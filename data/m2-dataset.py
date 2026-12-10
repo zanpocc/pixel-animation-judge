@@ -69,7 +69,9 @@ def corrupt_foot_slide(frames: list[Image.Image]) -> list[Image.Image]:
 
 
 def corrupt_shuffle(frames: list[Image.Image]) -> list[Image.Image]:
-    """坏样本 4：打乱帧顺序，模拟节奏错乱。"""
+    """坏样本 4：打乱帧顺序，模拟节奏错乱。帧数不足 3 帧时无法打乱，原样返回。"""
+    if len(frames) < 3:
+        return [f.copy() for f in frames]
     idx = list(range(len(frames)))
     idx[1], idx[2] = idx[2], idx[1]
     return [frames[i] for i in idx]
@@ -105,6 +107,9 @@ def main() -> None:
     pairs = []
     for name, fn in CORRUPTIONS.items():
         bad = [normalize(f) for f in fn(frames)]
+        # 破坏后与好样本像素相同（比如 2 帧待机打乱顺序）就跳过，没意义
+        if all(a.tobytes() == b.tobytes() for a, b in zip(frames, bad)):
+            continue
         bad_dir = outdir / "corrupted" / name
         bad_dir.mkdir(parents=True, exist_ok=True)
         for i, f in enumerate(bad):
