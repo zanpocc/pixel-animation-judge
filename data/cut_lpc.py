@@ -115,6 +115,11 @@ def cut_group(spritesheets: Path, layers: list[str], action: str,
 
     (outdir / "pairs.json").write_text(
         json.dumps(pairs, ensure_ascii=False, indent=2), encoding="utf-8")
+    (outdir / "meta.json").write_text(
+        json.dumps({"n_frames": len(frames), "fps": 8.0,
+                    "n_pairs": len(pairs), "action": action},
+                   ensure_ascii=False, indent=2),
+        encoding="utf-8")
     return len(frames)
 
 

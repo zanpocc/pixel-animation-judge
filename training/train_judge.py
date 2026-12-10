@@ -9,8 +9,13 @@
 同时坏样本的破坏类型对应的分项也要排在好样本之后。
 （比如 scale_jitter 那组，consistency 分项好 > 坏。）
 
+动作条件是文本：每组从 meta.json（没有就从文件夹名前缀）
+读动作名，到 judge_model.py 的 ACTION_SPECS 里取一句中文说明，
+字级编码后喂给模型。新动作只要在 ACTION_SPECS 里加一句说明，
+数据组名用 <动作>-来源-角色，就能一起训练。
+
 用法（先用 m2-dataset.py 从好样本生成坏样本）：
-  py training/train_judge.py --data-dir data/samples --epochs 20 --batch-size 8
+  py training/train_judge.py --data-dir data/samples --epochs 20 --batch-size 16
   py training/train_judge.py --data-dir data/samples --smoke   # 只跑 1 个 batch 验证流程
 """
 import argparse
@@ -22,9 +27,8 @@ import torch.nn.functional as F
 from PIL import Image
 from torch.utils.data import DataLoader, Dataset
 
-from judge_model import CORRUPTION_TO_DIM, DIMS, Judge
-
-ACTIONS = {"idle": 0, "walk": 1, "jump": 2, "run": 3}
+from judge_model import (ACTION_SPECS, CORRUPTION_TO_DIM, DIMS, Judge,
+                         build_vocab, tokenize_spec)
 
 
 def load_frames(folder: Path, max_frames: int = 0) -> torch.Tensor:
@@ -45,7 +49,7 @@ def load_frames(folder: Path, max_frames: int = 0) -> torch.Tensor:
 
 
 class PairDataset(Dataset):
-    def __init__(self, root: Path, max_frames: int = 0):
+    def __init__(self, root: Path, vocab, max_frames: int = 0):
         self.pairs = []
         for group in sorted(root.iterdir()):
             if not group.is_dir():
@@ -53,11 +57,22 @@ class PairDataset(Dataset):
             pj = group / "pairs.json"
             if not pj.exists():
                 continue
+            # 动作写在各组 meta.json 里（切帧脚本写）；老数据没有 meta.json
+            # 时退回文件夹名前缀，比如 walk-benchmoth-alien -> walk。
+            meta = group / "meta.json"
+            if meta.exists():
+                action = json.loads(meta.read_text(encoding="utf-8")).get("action")
+            else:
+                action = group.name.split("-")[0]
+            if action not in ACTION_SPECS:
+                print(f"跳过 {group.name}：动作 {action!r} 没有写说明，"
+                      f"先在 judge_model.py 的 ACTION_SPECS 里加一句。")
+                continue
+            spec_ids = tokenize_spec(ACTION_SPECS[action], vocab)
             good = load_frames(group / "frames", max_frames)
-            action = ACTIONS.get(group.name.split("-")[0], 0)
             for pair in json.loads(pj.read_text(encoding="utf-8")):
                 bad = load_frames(group / pair["bad"], max_frames)
-                self.pairs.append((good, bad, pair["corruption"], action))
+                self.pairs.append((good, bad, pair["corruption"], spec_ids))
 
     def __len__(self):
         return len(self.pairs)
@@ -75,11 +90,17 @@ def collate(batch):
         mask = torch.zeros(t_max, dtype=torch.bool)
         mask[:t] = True
         return out, mask
-    goods, bads, corrs, acts = zip(*batch)
+    goods, bads, corrs, specs = zip(*batch)
     g, gm = zip(*[pad(x) for x in goods])
     b, bm = zip(*[pad(x) for x in bads])
+    # 动作说明文本：按本批最长的一条补 0，掩码标出真实字。
+    s_max = max(s.shape[0] for s in specs)
+    s_ids = torch.zeros(len(specs), s_max, dtype=torch.long)
+    for i, s in enumerate(specs):
+        s_ids[i, :s.shape[0]] = s
+    s_mask = s_ids != 0
     return (torch.stack(g), torch.stack(gm), torch.stack(b), torch.stack(bm),
-            list(corrs), torch.tensor(acts))
+            list(corrs), s_ids, s_mask)
 
 
 def ranking_loss(good: torch.Tensor, bad: torch.Tensor) -> torch.Tensor:
@@ -102,12 +123,13 @@ def main():
     args = ap.parse_args()
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    ds = PairDataset(Path(args.data_dir), max_frames=args.max_frames)
+    vocab = build_vocab()
+    ds = PairDataset(Path(args.data_dir), vocab, max_frames=args.max_frames)
     if len(ds) == 0:
         raise SystemExit(f"{args.data_dir} 里没有成对数据，先用 data/m2-dataset.py 生成。")
     print(f"成对样本：{len(ds)} 组，设备：{device}")
     dl = DataLoader(ds, batch_size=args.batch_size, shuffle=True, collate_fn=collate)
-    model = Judge().to(device)
+    model = Judge(vocab_size=len(vocab)).to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr)
     # 余弦退火：学习率随 epoch 衰减到 0，减少后期震荡发散。
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=args.epochs)
@@ -118,11 +140,12 @@ def main():
         model.eval()
         correct = total = 0
         with torch.no_grad():
-            for g, gm, b, bm, _, acts in dl:
-                g, gm, b, bm, acts = g.to(device), gm.to(device), b.to(device), bm.to(device), acts.to(device)
+            for g, gm, b, bm, _, s_ids, s_mask in dl:
+                g, gm, b, bm = g.to(device), gm.to(device), b.to(device), bm.to(device)
+                s_ids, s_mask = s_ids.to(device), s_mask.to(device)
                 fps = torch.full((g.shape[0],), args.fps, device=device)
-                og = model(g, gm, acts, fps)
-                ob = model(b, bm, acts, fps)
+                og = model(g, gm, s_ids, s_mask, fps)
+                ob = model(b, bm, s_ids, s_mask, fps)
                 correct += int((og["total"] > ob["total"]).sum())
                 total += g.shape[0]
         model.train()
@@ -133,19 +156,22 @@ def main():
     for ep in range(args.epochs):
         model.train()
         # 注意：这里打印的是每批的平均 loss（总分项 + 分项），不是全 epoch 的和。
-        # 随机水平大约是 3.5/批（总分 0.69 + 每样本 0.5×0.69 的分项，共 8 个样本）。
+        # 随机水平大约是 1.0/批（总分 0.69 + 分项 0.5×0.69）。
+        # 分项损失是按样本平均的，不随 batch 变大而变大。
         tot = tot_total = tot_dim = n_batches = 0
-        for g, gm, b, bm, corrs, acts in dl:
-            g, gm, b, bm, acts = g.to(device), gm.to(device), b.to(device), bm.to(device), acts.to(device)
+        for g, gm, b, bm, corrs, s_ids, s_mask in dl:
+            g, gm, b, bm = g.to(device), gm.to(device), b.to(device), bm.to(device)
+            s_ids, s_mask = s_ids.to(device), s_mask.to(device)
             fps = torch.full((g.shape[0],), args.fps, device=device)
             with torch.amp.autocast("cuda", enabled=device == "cuda"):
-                og = model(g, gm, acts, fps)
-                ob = model(b, bm, acts, fps)
+                og = model(g, gm, s_ids, s_mask, fps)
+                ob = model(b, bm, s_ids, s_mask, fps)
                 loss_total = ranking_loss(og["total"], ob["total"])
                 loss_dim = torch.zeros((), device=device)
                 for i, c in enumerate(corrs):
                     d = DIMS.index(CORRUPTION_TO_DIM[c])
                     loss_dim = loss_dim + 0.5 * ranking_loss(og["dims"][i, d], ob["dims"][i, d])
+                loss_dim = loss_dim / len(corrs)
                 loss = loss_total + loss_dim
             opt.zero_grad()
             if scaler:
@@ -191,7 +217,8 @@ def main():
         model.load_state_dict(best_state)
         print(f"已恢复最佳权重：epoch {best_ep}，全量准确率 {best_acc:.2f}")
     Path(args.out).parent.mkdir(parents=True, exist_ok=True)
-    torch.save({"state": model.state_dict(), "dims": DIMS}, args.out)
+    torch.save({"state": model.state_dict(), "dims": DIMS,
+                "specs": ACTION_SPECS, "vocab": vocab}, args.out)
     print(f"已保存：{args.out}")
 
     # 快速自查：好样本总分应高于坏样本。按破坏类型逐组打印，
@@ -207,10 +234,10 @@ def main():
         per_corr = defaultdict(lambda: [0, 0])  # 破坏类型 -> [分开数, 总数]
         examples = {}  # 破坏类型 -> 第一条坏样本的 (最差帧, 最差分项, 诊断文本)
         good_raw_all, bad_raw_all = [], []
-        for g, gm, b, bm, corrs, acts in dl:
+        for g, gm, b, bm, corrs, s_ids, s_mask in dl:
             fps = torch.full((g.shape[0],), args.fps, device=device)
-            og = model(g.to(device), gm.to(device), acts.to(device), fps)
-            ob = model(b.to(device), bm.to(device), acts.to(device), fps)
+            og = model(g.to(device), gm.to(device), s_ids.to(device), s_mask.to(device), fps)
+            ob = model(b.to(device), bm.to(device), s_ids.to(device), s_mask.to(device), fps)
             good_raw = [float(x) for x in og["total"]]
             bad_raw = [float(x) for x in ob["total"]]
             good_raw_all += good_raw

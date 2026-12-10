@@ -1,10 +1,17 @@
 """Judge v1：帧序列打分模型。
 
-输入：一组帧（数量可变，128x128 RGB）+ 动作 id + fps。
+输入：一组帧（数量可变，128x128 RGB）+ 动作文本说明 + fps。
 输出：总分（0-100）、5 个分项分、最差帧分布、一句话诊断文本。
 
 结构：逐帧小 CNN 编码 -> 时序 Transformer（带 padding mask）->
-注意力汇聚 -> 与动作 embedding 融合 -> 多个打分头。
+注意力汇聚 -> 与动作文本向量融合 -> 多个打分头。
+
+动作条件是文本，不是动作 id：每个动作配一句中文说明
+（ACTION_SPECS），字级编码后取平均，得到 32 维条件向量。
+新动作只要写一句说明就能加进来，说明里出现过的字
+（比如“腾空”“循环”）共享同一份字向量，模型不用从零学。
+想加动作：在 ACTION_SPECS 里加一行，数据组名用
+<动作>-来源-角色，重新训练。
 
 分项：readability（可读性）、consistency（一致性）、loop（循环）、
 physics（物理合理）、style（风格统一）。
@@ -25,6 +32,47 @@ CORRUPTION_TO_DIM = {
     "shuffle": "readability",
     "loop_break": "loop",
 }
+
+
+# 动作说明：每个动作一句中文，讲清楚这个动作应该长什么样。
+# 加新动作就在这里加一行，说明尽量用已出现过的字词，
+# 这样新动作能直接借用学过的字向量。
+ACTION_SPECS = {
+    "idle": "待机：原地站立不动，身体轻微上下起伏，双脚不动，可以眨眼，首尾相接成循环",
+    "walk": "走：双腿交替向前迈步，身体平稳前进，双脚轮流着地不打滑，首尾相接成循环",
+    "jump": "跳：先下蹲蓄力再起跳，腾空后下落，落地时下蹲缓冲，身体先升后落",
+    "run": "跑：双腿大幅交替摆动，身体前倾，有腾空阶段，速度比走快，首尾相接成循环",
+}
+
+PAD, UNK = "<pad>", "<unk>"
+
+
+def build_vocab(specs=ACTION_SPECS):
+    """从全部动作说明里收集字表，顺序固定，多机一致。"""
+    chars = sorted({ch for s in specs.values() for ch in s})
+    return [PAD, UNK] + chars
+
+
+def tokenize_spec(text: str, vocab) -> torch.Tensor:
+    """说明文本 -> 字 id 序列（字级编码，未登录字记为 <unk>）。"""
+    idx = {ch: i for i, ch in enumerate(vocab)}
+    return torch.tensor([idx.get(ch, 1) for ch in text], dtype=torch.long)
+
+
+class TextEncoder(nn.Module):
+    """动作说明文本 -> 32 维条件向量。字级编码 + 平均池化。"""
+
+    def __init__(self, vocab_size: int, dim: int = 32):
+        super().__init__()
+        self.emb = nn.Embedding(vocab_size, dim, padding_idx=0)
+        self.proj = nn.Sequential(nn.Linear(dim, dim), nn.ReLU())
+
+    def forward(self, ids, mask):
+        # ids: (B, L)，mask: (B, L) True 表示真实字
+        e = self.emb(ids)  # (B, L, dim)
+        m = mask.unsqueeze(-1).float()
+        pooled = (e * m).sum(1) / m.sum(1).clamp(min=1.0)
+        return self.proj(pooled)
 
 
 class FrameEncoder(nn.Module):
@@ -56,8 +104,11 @@ class FrameEncoder(nn.Module):
 
 
 class Judge(nn.Module):
-    def __init__(self, frame_dim: int = 128, n_actions: int = 8):
+    def __init__(self, frame_dim: int = 128, vocab_size: int = None):
         super().__init__()
+        self.vocab = build_vocab()
+        if vocab_size is None:
+            vocab_size = len(self.vocab)
         self.frame_encoder = FrameEncoder(frame_dim)
         enc = nn.TransformerEncoderLayer(
             d_model=frame_dim, nhead=4, dim_feedforward=256,
@@ -66,21 +117,22 @@ class Judge(nn.Module):
         self.temporal = nn.TransformerEncoder(enc, num_layers=2)
         self.attn = nn.MultiheadAttention(frame_dim, 4, batch_first=True)
         self.pool_query = nn.Parameter(torch.randn(1, 1, frame_dim))
-        self.action_emb = nn.Embedding(n_actions, 32)
-        fused = frame_dim + 32 + 1  # 序列向量 + 动作 + fps
+        self.text_enc = TextEncoder(vocab_size)
+        fused = frame_dim + 32 + 1  # 序列向量 + 动作文本 + fps
         self.total_head = nn.Sequential(nn.Linear(fused, 64), nn.ReLU(), nn.Linear(64, 1))
         self.dim_head = nn.Sequential(nn.Linear(fused, 64), nn.ReLU(), nn.Linear(64, len(DIMS)))
         self.frame_head = nn.Linear(frame_dim, 1)  # 每帧一个“坏程度”分数
 
-    def forward(self, frames, mask, action_id, fps):
-        """frames: (B, T, 3, 128, 128)；mask: (B, T) True 表示真实帧。"""
+    def forward(self, frames, mask, spec_ids, spec_mask, fps):
+        """frames: (B, T, 3, 128, 128)；mask: (B, T) True 表示真实帧。
+        spec_ids/spec_mask: 动作说明文本的字 id 与掩码。"""
         b, t = frames.shape[:2]
         feats = self.frame_encoder(frames.reshape(b * t, 3, 128, 128)).reshape(b, t, -1)
         feats = self.temporal(feats, src_key_padding_mask=~mask)
         q = self.pool_query.expand(b, -1, -1)
         pooled, _ = self.attn(q, feats, feats, key_padding_mask=~mask)
         pooled = pooled[:, 0]
-        cond = torch.cat([self.action_emb(action_id),
+        cond = torch.cat([self.text_enc(spec_ids, spec_mask),
                           fps.unsqueeze(1).float() / 30.0], dim=1)
         fused = torch.cat([pooled, cond], dim=1)
         total = self.total_head(fused).squeeze(-1)          # (B,)

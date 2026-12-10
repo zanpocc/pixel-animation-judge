@@ -35,8 +35,9 @@ def load_m2_dataset(script: Path):
     return mod
 
 
-def write_group(frames, outdir: Path, m2, fps: float = 8.0) -> int:
-    """frames: 未归一化的 RGBA 帧列表。归一化 + 破坏 + pairs.json + meta.json。"""
+def write_group(frames, outdir: Path, m2, fps: float = 8.0, action: str = None) -> int:
+    """frames: 未归一化的 RGBA 帧列表。归一化 + 破坏 + pairs.json + meta.json。
+    动作写进 meta.json，训练时从这里读，不再只靠文件夹名前缀猜。"""
     frames = [m2.normalize(f) for f in frames]
     outdir.mkdir(parents=True, exist_ok=True)
     good_dir = outdir / "frames"
@@ -58,7 +59,9 @@ def write_group(frames, outdir: Path, m2, fps: float = 8.0) -> int:
         json.dumps(pairs, ensure_ascii=False, indent=2), encoding="utf-8")
     (outdir / "meta.json").write_text(
         json.dumps({"n_frames": len(frames), "fps": fps,
-                    "n_pairs": len(pairs)}, ensure_ascii=False, indent=2),
+                    "n_pairs": len(pairs),
+                    "action": action or outdir.name.split("-")[0]},
+                   ensure_ascii=False, indent=2),
         encoding="utf-8")
     return len(frames)
 
@@ -86,7 +89,7 @@ def cut_benchmoth(root: Path, out: Path, m2) -> int:
                 continue
             frames = [sheet.crop((f["x"], f["y"], f["x"] + f["w"], f["y"] + f["h"]))
                       for f in dirs[0]["frames"]]
-            write_group(frames, out / f"{action}-benchmoth-{char_dir.name}", m2, fps=10.0)
+            write_group(frames, out / f"{action}-benchmoth-{char_dir.name}", m2, fps=10.0, action=action)
             n += 1
     return n
 
@@ -120,7 +123,7 @@ def cut_knight(root: Path, out: Path, m2) -> int:
             canvas = Image.new("RGBA", (256, 256), (0, 0, 0, 0))
             canvas.alpha_composite(cell, ((256 - w) // 2, 246 - h))
             frames.append(canvas)
-        write_group(frames, out / f"{action}-knight", m2, fps=8.0)
+        write_group(frames, out / f"{action}-knight", m2, fps=8.0, action=action)
         n += 1
     return n
 
@@ -138,7 +141,7 @@ def cut_centurion(root: Path, out: Path, m2) -> int:
             img = Image.open(strip).convert("RGBA")
             fw = img.size[0] // 4  # 96x32，一条 4 帧
             frames = [img.crop((i * fw, 0, (i + 1) * fw, img.size[1])) for i in range(4)]
-            write_group(frames, out / f"{action}-centurion-{color.lower()}", m2, fps=8.0)
+            write_group(frames, out / f"{action}-centurion-{color.lower()}", m2, fps=8.0, action=action)
             n += 1
     return n
 
@@ -166,7 +169,7 @@ def cut_ranger(root: Path, out: Path, m2) -> int:
             continue
         fw = strip.size[0] // 4
         frames = [strip.crop((i * fw, 0, (i + 1) * fw, strip.size[1])) for i in range(4)]
-        write_group(frames, out / f"{action}-ranger", m2, fps=8.0)
+        write_group(frames, out / f"{action}-ranger", m2, fps=8.0, action=action)
         n += 1
     # 跳：不要收。Jump 的 64x24 合条 4 格是同一跳跃姿势的 4 个方向，
     # 不是 4 帧时间序列，收进来会教坏模型（已实测确认并删组）。
@@ -191,7 +194,7 @@ def cut_margery(root: Path, out: Path, m2) -> int:
                 break
             frames.append(Image.open(p).convert("RGBA"))
         if frames:
-            write_group(frames, out / f"{action}-margery", m2, fps=8.0)
+            write_group(frames, out / f"{action}-margery", m2, fps=8.0, action=action)
             n += 1
     return n
 
