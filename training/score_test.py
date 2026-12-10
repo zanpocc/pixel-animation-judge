@@ -9,9 +9,10 @@ pairs.json、meta.json（切帧脚本生成）。对每组打好样本和每个�
   py training/score_test.py --model training/judge_v1.pt --test-dir data/test --action walk
 
 --action 不给时，按各组 meta.json 里的动作打分；给了就全部用这个
-动作打分（比如攻击组：检查点里没有 attack 的说明，只能借 walk
-的说明去评——条件是错配的，这个结果只说明视觉主干本身能不能
-分出好坏，不能说明判官懂攻击）。
+动作打分。--fallback-action 只在某组动作不在检查点里时生效，
+借这个动作的说明去评（比如攻击组：检查点里没有 attack 的说明，
+只能借 walk 的说明评——条件是错配的，这个结果只说明视觉主干
+本身能不能分出好坏，不能说明判官懂攻击）。
 
 输出示例：
   walk-horse-scratchio（动作 walk）：好 82.3 | 坏 foot_slide 12.1, ... | 5/5 分开
@@ -29,6 +30,7 @@ def main():
     ap.add_argument("--model", default="training/judge_v1.pt")
     ap.add_argument("--test-dir", required=True)
     ap.add_argument("--action", help="强制用这个动作的说明打分（见文件头说明）")
+    ap.add_argument("--fallback-action", help="某组动作不在检查点里时，借这个动作的说明打分")
     ap.add_argument("--fps", type=float, default=8.0)
     args = ap.parse_args()
 
@@ -45,8 +47,11 @@ def main():
             if meta.exists() else group.name.split("-")[0]
         score_action = args.action or action
         if score_action not in ckpt["specs"]:
-            print(f"{group.name}：跳过，动作 {score_action!r} 不在检查点里。")
-            continue
+            if args.fallback_action and args.fallback_action in ckpt["specs"]:
+                score_action = args.fallback_action
+            else:
+                print(f"{group.name}：跳过，动作 {score_action!r} 不在检查点里。")
+                continue
         good = score_frames(model, ckpt, device,
                             load_frames(group / "frames"), score_action, args.fps)
         pairs = json.loads((group / "pairs.json").read_text(encoding="utf-8"))
