@@ -98,7 +98,26 @@ def main():
     dl = DataLoader(ds, batch_size=args.batch_size, shuffle=True, collate_fn=collate)
     model = Judge().to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr)
+    # 余弦退火：学习率随 epoch 衰减到 0，减少后期震荡发散。
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=args.epochs)
     scaler = torch.amp.GradScaler("cuda") if device == "cuda" else None
+
+    def eval_accuracy() -> float:
+        """全量成对准确率：好样本原始分高于坏样本的比例。"""
+        model.eval()
+        correct = total = 0
+        with torch.no_grad():
+            for g, gm, b, bm, _, acts in dl:
+                g, gm, b, bm, acts = g.to(device), gm.to(device), b.to(device), bm.to(device), acts.to(device)
+                fps = torch.full((g.shape[0],), args.fps, device=device)
+                og = model(g, gm, acts, fps)
+                ob = model(b, bm, acts, fps)
+                correct += int((og["total"] > ob["total"]).sum())
+                total += g.shape[0]
+        model.train()
+        return correct / max(total, 1)
+
+    best_acc, best_ep, best_state = -1.0, -1, None
 
     for ep in range(args.epochs):
         model.train()
@@ -120,10 +139,14 @@ def main():
             opt.zero_grad()
             if scaler:
                 scaler.scale(loss).backward()
+                scaler.unscale_(opt)
+                # 梯度裁剪：防止某一步把权重冲垮（小数据上实测会突然发散）。
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
                 scaler.step(opt)
                 scaler.update()
             else:
                 loss.backward()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
                 opt.step()
             tot += loss.item()
             tot_total += loss_total.item()
@@ -131,11 +154,23 @@ def main():
             n_batches += 1
             if args.smoke:
                 break
+        sched.step()
+        # 每轮全量评估，保留准确率最高的权重，而不是最后一轮的。
+        # 小数据训练后期容易发散崩回随机水平，最后一轮往往不是最好的。
+        acc = eval_accuracy()
+        if acc > best_acc:
+            best_acc, best_ep = acc, ep + 1
+            best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
         print(f"epoch {ep + 1}/{args.epochs}  loss {tot / n_batches:.3f} "
-              f"(总分 {tot_total / n_batches:.3f} + 分项 {tot_dim / n_batches:.3f})")
+              f"(总分 {tot_total / n_batches:.3f} + 分项 {tot_dim / n_batches:.3f})  "
+              f"全量准确率 {acc:.2f}（最佳 {best_acc:.2f} @ epoch {best_ep}）")
         if args.smoke:
             break
 
+    # 恢复最佳权重再保存、再自查，避免把发散后崩掉的模型存下来。
+    if best_state is not None:
+        model.load_state_dict(best_state)
+        print(f"已恢复最佳权重：epoch {best_ep}，全量准确率 {best_acc:.2f}")
     Path(args.out).parent.mkdir(parents=True, exist_ok=True)
     torch.save({"state": model.state_dict(), "dims": DIMS}, args.out)
     print(f"已保存：{args.out}")
@@ -147,21 +182,29 @@ def main():
     # 一旦漂到 -10 以下就全压成 0.0，看不出区别，只作参考。
     model.eval()
     with torch.no_grad():
-        g, gm, b, bm, corrs, acts = next(iter(dl))
-        fps = torch.full((g.shape[0],), args.fps, device=device)
-        og = model(g.to(device), gm.to(device), acts.to(device), fps)
-        ob = model(b.to(device), bm.to(device), acts.to(device), fps)
         from judge_model import to_score
-        good_raw = [float(x) for x in og["total"]]
-        bad_raw = [float(x) for x in ob["total"]]
-        good_s = [round(float(x), 1) for x in to_score(og["total"])]
-        bad_s = [round(float(x), 1) for x in to_score(ob["total"])]
-        correct = sum(1 for a, b in zip(good_raw, bad_raw) if a > b)
         import statistics
-        print(f"成对准确率（按原始分）：{correct}/{len(good_raw)} 组好样本分高于坏样本")
-        print(f"原始分均值：好 {statistics.fmean(good_raw):.2f}，坏 {statistics.fmean(bad_raw):.2f}")
-        for c, a, b, sa, sb in zip(corrs, good_raw, bad_raw, good_s, bad_s):
-            print(f"  {c:14s} 好 {a:6.2f}（{sa:5.1f}）  坏 {b:6.2f}（{sb:5.1f}）  {'分开' if a > b else '没分开'}")
+        from collections import defaultdict
+        per_corr = defaultdict(lambda: [0, 0])  # 破坏类型 -> [分开数, 总数]
+        good_raw_all, bad_raw_all = [], []
+        for g, gm, b, bm, corrs, acts in dl:
+            fps = torch.full((g.shape[0],), args.fps, device=device)
+            og = model(g.to(device), gm.to(device), acts.to(device), fps)
+            ob = model(b.to(device), bm.to(device), acts.to(device), fps)
+            good_raw = [float(x) for x in og["total"]]
+            bad_raw = [float(x) for x in ob["total"]]
+            good_raw_all += good_raw
+            bad_raw_all += bad_raw
+            for c, a, b in zip(corrs, good_raw, bad_raw):
+                per_corr[c][1] += 1
+                if a > b:
+                    per_corr[c][0] += 1
+        correct = sum(1 for a, b in zip(good_raw_all, bad_raw_all) if a > b)
+        print(f"成对准确率（按原始分，全量）：{correct}/{len(good_raw_all)}")
+        print(f"原始分均值：好 {statistics.fmean(good_raw_all):.2f}，坏 {statistics.fmean(bad_raw_all):.2f}")
+        for c in sorted(per_corr):
+            ok, n = per_corr[c]
+            print(f"  {c:14s} {ok}/{n} 分开")
 
 
 if __name__ == "__main__":
