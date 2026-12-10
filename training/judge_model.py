@@ -57,6 +57,7 @@ class Judge(nn.Module):
             batch_first=True, dropout=0.1,
         )
         self.temporal = nn.TransformerEncoder(enc, num_layers=2)
+        self.attn = nn.MultiheadAttention(frame_dim, 4, batch_first=True)
         self.pool_query = nn.Parameter(torch.randn(1, 1, frame_dim))
         self.action_emb = nn.Embedding(n_actions, 32)
         fused = frame_dim + 32 + 1  # 序列向量 + 动作 + fps
@@ -70,8 +71,7 @@ class Judge(nn.Module):
         feats = self.frame_encoder(frames.reshape(b * t, 3, 128, 128)).reshape(b, t, -1)
         feats = self.temporal(feats, src_key_padding_mask=~mask)
         q = self.pool_query.expand(b, -1, -1)
-        pooled, _ = nn.MultiheadAttention(feats.shape[-1], 4, batch_first=True)(q, feats, feats,
-            key_padding_mask=~mask)
+        pooled, _ = self.attn(q, feats, feats, key_padding_mask=~mask)
         pooled = pooled[:, 0]
         cond = torch.cat([self.action_emb(action_id),
                           fps.unsqueeze(1).float() / 30.0], dim=1)
