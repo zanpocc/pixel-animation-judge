@@ -27,18 +27,25 @@ from judge_model import CORRUPTION_TO_DIM, DIMS, Judge
 ACTIONS = {"idle": 0, "walk": 1, "jump": 2, "run": 3}
 
 
-def load_frames(folder: Path) -> torch.Tensor:
+def load_frames(folder: Path, max_frames: int = 0) -> torch.Tensor:
     imgs = sorted(folder.glob("frame_*.png"))
     arr = []
     for p in imgs:
         im = Image.open(p).convert("RGB").resize((128, 128), Image.NEAREST)
         t = torch.from_numpy(__import__("numpy").array(im)).permute(2, 0, 1).float() / 255.0
         arr.append(t)
-    return torch.stack(arr)  # (T, 3, 128, 128)
+    frames = torch.stack(arr)  # (T, 3, 128, 128)
+    # 长序列均匀抽帧：Knight 待机 51 帧、Benchmoth 待机 25 帧，
+    # 不抽的话一个 batch 会被垫到 51 帧，全是无效计算。
+    # 抽到 16 帧仍覆盖完整循环；好坏样本用同一套下标抽，破坏对齐。
+    if max_frames and frames.shape[0] > max_frames:
+        idx = torch.linspace(0, frames.shape[0] - 1, max_frames).long()
+        frames = frames[idx]
+    return frames
 
 
 class PairDataset(Dataset):
-    def __init__(self, root: Path):
+    def __init__(self, root: Path, max_frames: int = 0):
         self.pairs = []
         for group in sorted(root.iterdir()):
             if not group.is_dir():
@@ -46,10 +53,10 @@ class PairDataset(Dataset):
             pj = group / "pairs.json"
             if not pj.exists():
                 continue
-            good = load_frames(group / "frames")
+            good = load_frames(group / "frames", max_frames)
             action = ACTIONS.get(group.name.split("-")[0], 0)
             for pair in json.loads(pj.read_text(encoding="utf-8")):
-                bad = load_frames(group / pair["bad"])
+                bad = load_frames(group / pair["bad"], max_frames)
                 self.pairs.append((good, bad, pair["corruption"], action))
 
     def __len__(self):
@@ -83,15 +90,19 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--data-dir", required=True)
     ap.add_argument("--epochs", type=int, default=20)
-    ap.add_argument("--batch-size", type=int, default=8)
+    ap.add_argument("--batch-size", type=int, default=16)
     ap.add_argument("--lr", type=float, default=1e-3)
     ap.add_argument("--fps", type=float, default=8.0)
+    ap.add_argument("--max-frames", type=int, default=16,
+                    help="每条序列最多保留的帧数，超出的均匀抽帧（0=不抽）")
+    ap.add_argument("--eval-every", type=int, default=5,
+                    help="每隔多少轮做一次全量准确率评估")
     ap.add_argument("--smoke", action="store_true")
     ap.add_argument("--out", default="training/judge_v1.pt")
     args = ap.parse_args()
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    ds = PairDataset(Path(args.data_dir))
+    ds = PairDataset(Path(args.data_dir), max_frames=args.max_frames)
     if len(ds) == 0:
         raise SystemExit(f"{args.data_dir} 里没有成对数据，先用 data/m2-dataset.py 生成。")
     print(f"成对样本：{len(ds)} 组，设备：{device}")
@@ -157,13 +168,21 @@ def main():
         sched.step()
         # 每轮全量评估，保留准确率最高的权重，而不是最后一轮的。
         # 小数据训练后期容易发散崩回随机水平，最后一轮往往不是最好的。
-        acc = eval_accuracy()
-        if acc > best_acc:
-            best_acc, best_ep = acc, ep + 1
-            best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
-        print(f"epoch {ep + 1}/{args.epochs}  loss {tot / n_batches:.3f} "
-              f"(总分 {tot_total / n_batches:.3f} + 分项 {tot_dim / n_batches:.3f})  "
-              f"全量准确率 {acc:.2f}（最佳 {best_acc:.2f} @ epoch {best_ep}）")
+        # 全量评估本身要把全部数据再跑一遍，数据量大了每轮都评很贵，
+        # 所以默认每 5 轮评一次，最后一轮一定评。
+        if (ep + 1) % args.eval_every == 0 or ep == args.epochs - 1 or args.smoke:
+            acc = eval_accuracy()
+            if acc > best_acc:
+                best_acc, best_ep = acc, ep + 1
+                best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+            print(f"epoch {ep + 1}/{args.epochs}  loss {tot / n_batches:.3f} "
+                  f"(总分 {tot_total / n_batches:.3f} + 分项 {tot_dim / n_batches:.3f})  "
+                  f"全量准确率 {acc:.2f}（最佳 {best_acc:.2f} @ epoch {best_ep}）")
+        else:
+            best_txt = f"{best_acc:.2f} @ epoch {best_ep}" if best_ep > 0 else "暂无"
+            print(f"epoch {ep + 1}/{args.epochs}  loss {tot / n_batches:.3f} "
+                  f"(总分 {tot_total / n_batches:.3f} + 分项 {tot_dim / n_batches:.3f})  "
+                  f"（本轮未评估，最佳 {best_txt}）")
         if args.smoke:
             break
 
