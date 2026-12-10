@@ -19,6 +19,8 @@ physics（物理合理）、style（风格统一）。
 诊断文本不是语言模型自由生成的：它是把“最差分项 + 最差帧”
 拼成模板句子，是对分数的解读。等数据多了再考虑学一个文本头。
 """
+import math
+
 import torch
 import torch.nn as nn
 
@@ -75,6 +77,22 @@ class TextEncoder(nn.Module):
         return self.proj(pooled)
 
 
+def sinusoidal_pos(length: int, dim: int) -> torch.Tensor:
+    """正弦位置编码 (length, dim)：让时序 Transformer 看见帧的先后顺序。
+
+    没有它，Transformer + 注意力汇聚对帧排列完全不敏感——
+    打乱帧顺序的坏样本和好样本得分一模一样，模型永远学不会
+    shuffle 这类破坏（实测：292 对数据上 shuffle 只分开 12/57）。
+    正弦编码不需要训练参数，任意长度都能用。
+    """
+    pos = torch.arange(length, dtype=torch.float32).unsqueeze(1)
+    div = torch.exp(torch.arange(0, dim, 2).float() * (-math.log(10000.0) / dim))
+    pe = torch.zeros(length, dim)
+    pe[:, 0::2] = torch.sin(pos * div)
+    pe[:, 1::2] = torch.cos(pos * div)
+    return pe
+
+
 class FrameEncoder(nn.Module):
     """每帧 3x128x128 -> 128 维向量。小 CNN，数据少时比 ViT 稳。"""
 
@@ -128,6 +146,8 @@ class Judge(nn.Module):
         spec_ids/spec_mask: 动作说明文本的字 id 与掩码。"""
         b, t = frames.shape[:2]
         feats = self.frame_encoder(frames.reshape(b * t, 3, 128, 128)).reshape(b, t, -1)
+        # 位置编码：帧的顺序信息，没有它模型看不出帧被打乱过。
+        feats = feats + sinusoidal_pos(t, feats.size(-1)).to(feats.device).unsqueeze(0)
         feats = self.temporal(feats, src_key_padding_mask=~mask)
         q = self.pool_query.expand(b, -1, -1)
         pooled, _ = self.attn(q, feats, feats, key_padding_mask=~mask)

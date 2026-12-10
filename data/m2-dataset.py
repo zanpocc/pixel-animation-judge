@@ -69,12 +69,17 @@ def corrupt_foot_slide(frames: list[Image.Image]) -> list[Image.Image]:
 
 
 def corrupt_shuffle(frames: list[Image.Image]) -> list[Image.Image]:
-    """坏样本 4：打乱帧顺序，模拟节奏错乱。帧数不足 3 帧时无法打乱，原样返回。"""
+    """坏样本 4：整段倒放，模拟节奏错乱。帧数不足 3 帧时无法打乱，原样返回。
+
+    为什么不用“换两帧”：换相邻两帧在待机/平滑循环里几乎看不出来；
+    而且训练时序列会被均匀抽帧到最多 16 帧，换掉的那两帧很可能
+    根本没被抽到，坏样本抽完和好样本一模一样。整段倒放不存在
+    这个问题：走、跑、跳倒放都明显是错的，抽帧后顺序还是反的。
+    （待机倒放本身几乎看不出区别，这是待机动作的固有性质。）
+    """
     if len(frames) < 3:
         return [f.copy() for f in frames]
-    idx = list(range(len(frames)))
-    idx[1], idx[2] = idx[2], idx[1]
-    return [frames[i] for i in idx]
+    return [f.copy() for f in reversed(frames)]
 
 
 def corrupt_loop_break(frames: list[Image.Image]) -> list[Image.Image]:
