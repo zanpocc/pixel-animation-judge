@@ -27,8 +27,32 @@ from judge_model import DIM_ZH, Judge, diagnose, to_score, tokenize_spec
 from train_judge import load_frames
 
 
-def load_candidate(frames_dir: Path = None, strip: Path = None,
-                   n_frames: int = 0) -> torch.Tensor:
+def load_judge(model_path: str):
+    """加载检查点，返回 (model, ckpt, device)。供 score_test.py 复用。"""
+    ckpt = torch.load(model_path, map_location="cpu", weights_only=False)
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    model = Judge(vocab_size=len(ckpt["vocab"])).to(device)
+    model.load_state_dict(ckpt["state"])
+    model.eval()
+    return model, ckpt, device
+
+
+def score_frames(model, ckpt, device, frames: torch.Tensor,
+                 action: str, fps: float = 8.0) -> dict:
+    """给一组帧打分。frames: (T, 3, 128, 128)。返回总分/分项/最差帧/诊断。"""
+    specs = ckpt["specs"]
+    spec_ids = tokenize_spec(specs[action], ckpt["vocab"]).unsqueeze(0)
+    spec_mask = spec_ids != 0
+    mask = torch.ones(1, frames.shape[0], dtype=torch.bool)
+    fps_t = torch.tensor([fps])
+    with torch.no_grad():
+        out = model(frames.unsqueeze(0).to(device), mask.to(device),
+                    spec_ids.to(device), spec_mask.to(device), fps_t.to(device))
+    total = float(to_score(out["total"])[0])
+    dims = {d: float(v) for d, v in zip(ckpt["dims"], to_score(out["dims"][0]))}
+    wf, wd, text = diagnose(out)[0]
+    return {"total": total, "dims": dims,
+            "worst_frame": wf, "worst_dim": wd, "diagnosis": text}
     """候选动画 -> (T, 3, 128, 128)，与训练时同一套归一化。"""
     if frames_dir is not None:
         return load_frames(frames_dir)
@@ -55,38 +79,22 @@ def main():
     if bool(args.frames) == bool(args.strip):
         raise SystemExit("二选一：--frames 帧目录，或 --strip 精灵条 + --n-frames。")
 
-    ckpt = torch.load(args.model, map_location="cpu", weights_only=False)
+    model, ckpt, device = load_judge(args.model)
     specs = ckpt["specs"]
-    vocab = ckpt["vocab"]
     if args.action not in specs:
         raise SystemExit(f"动作 {args.action!r} 不在检查点里，可选：{sorted(specs)}")
-
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    model = Judge(vocab_size=len(vocab)).to(device)
-    model.load_state_dict(ckpt["state"])
-    model.eval()
 
     frames = load_candidate(
         Path(args.frames) if args.frames else None,
         Path(args.strip) if args.strip else None, args.n_frames)
-    spec_ids = tokenize_spec(specs[args.action], vocab).unsqueeze(0)
-    spec_mask = spec_ids != 0
-    mask = torch.ones(1, frames.shape[0], dtype=torch.bool)
-    fps = torch.tensor([args.fps])
-
-    with torch.no_grad():
-        out = model(frames.unsqueeze(0).to(device), mask.to(device),
-                    spec_ids.to(device), spec_mask.to(device), fps.to(device))
-    total = float(to_score(out["total"])[0])
-    dims = {d: float(v) for d, v in zip(ckpt["dims"], to_score(out["dims"][0]))}
-    wf, wd, text = diagnose(out)[0]
+    r = score_frames(model, ckpt, device, frames, args.action, args.fps)
 
     print(f"动作：{args.action}（{specs[args.action]}）  帧数：{frames.shape[0]}")
-    print(f"总分：{total:.1f} / 100")
+    print(f"总分：{r['total']:.1f} / 100")
     for d in ckpt["dims"]:
-        print(f"  {DIM_ZH[d]:6s} {dims[d]:.1f}")
-    print(f"最差帧：第 {wf + 1} 帧（{DIM_ZH[wd]}最低）")
-    print(f"诊断：{text}")
+        print(f"  {DIM_ZH[d]:6s} {r['dims'][d]:.1f}")
+    print(f"最差帧：第 {r['worst_frame'] + 1} 帧（{DIM_ZH[r['worst_dim']]}最低）")
+    print(f"诊断：{r['diagnosis']}")
 
 
 if __name__ == "__main__":

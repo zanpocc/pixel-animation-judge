@@ -97,14 +97,14 @@ def cut_benchmoth(root: Path, out: Path, m2) -> int:
 # ---------------- Dark Knight ----------------
 
 META_RE = re.compile(
-    r"- name: (?:Walk|Idle|Jump|Run)(\d+)\s+rect:\s+serializedVersion: 2\s+"
+    r"- name: \d*([A-Za-z]+)(\d+)\s+rect:\s+serializedVersion: 2\s+"
     r"x: (\d+)\s+y: (\d+)\s+width: (\d+)\s+height: (\d+)")
 
 
-def cut_knight(root: Path, out: Path, m2) -> int:
+def cut_knight(root: Path, out: Path, m2, actions=("walk", "idle", "jump")) -> int:
     n = 0
     sprites = root / "knight" / "Knight 2D" / "Sprites"
-    for action in ["walk", "idle", "jump"]:
+    for action in actions:
         png = sprites / f"{action.capitalize()}.png"
         meta = sprites / f"{action.capitalize()}.png.meta"
         if not png.exists() or not meta.exists():
@@ -113,9 +113,13 @@ def cut_knight(root: Path, out: Path, m2) -> int:
         img = Image.open(png).convert("RGBA")
         W, H = img.size
         rects = META_RE.findall(meta.read_text(encoding="utf-8", errors="ignore"))
-        rects = sorted(rects, key=lambda r: int(r[0]))
+        # 只要这个动画自己的帧。注意帧名里常带一个数字前缀做区分
+        # （比如 Attack1 的帧叫 1Attack0000），比对时把数字都去掉。
+        rects = [r for r in rects
+                 if re.sub(r"\d", "", r[0]).lower() == re.sub(r"\d", "", action).lower()]
+        rects = sorted(rects, key=lambda r: int(r[1]))
         frames = []
-        for _, x, y, w, h in rects:
+        for _, _, x, y, w, h in rects:
             x, y, w, h = int(x), int(y), int(w), int(h)
             top = H - y - h  # Unity 的 y 从底边算起
             cell = img.crop((x, top, x + w, top + h))
