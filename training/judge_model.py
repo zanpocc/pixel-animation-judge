@@ -78,7 +78,9 @@ class Judge(nn.Module):
         fused = torch.cat([pooled, cond], dim=1)
         total = self.total_head(fused).squeeze(-1)          # (B,)
         dims = self.dim_head(fused)                          # (B, 5)
-        frame_bad = self.frame_head(feats).squeeze(-1)       # (B, T)
+        # 注意：混合精度下 frame_head 输出是 float16，-1e9 会溢出，
+        # 先转 float32 再填 -1e9。
+        frame_bad = self.frame_head(feats).squeeze(-1).float()  # (B, T)
         frame_bad = frame_bad.masked_fill(~mask, -1e9)
         return {"total": total, "dims": dims, "frame_bad": frame_bad}
 
