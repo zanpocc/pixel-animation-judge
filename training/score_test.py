@@ -36,6 +36,10 @@ def main():
 
     model, ckpt, device = load_judge(args.model)
     root = Path(args.test_dir)
+    if not root.exists():
+        raise SystemExit(
+            f"找不到 {root}。先确认测试包解压到了这个位置——常见原因是 zip 里"
+            f"多了一层 data/，实际在 {root.parent / 'data' / root.name}。")
     groups = sorted(p for p in root.iterdir() if p.is_dir() and (p / "pairs.json").exists())
     if not groups:
         raise SystemExit(f"{root} 里没有测试组，先用 data/cut_test.py 切。")
