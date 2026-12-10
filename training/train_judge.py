@@ -24,7 +24,7 @@ from torch.utils.data import DataLoader, Dataset
 
 from judge_model import CORRUPTION_TO_DIM, DIMS, Judge
 
-ACTIONS = {"idle": 0, "walk": 1, "jump": 2}
+ACTIONS = {"idle": 0, "walk": 1, "jump": 2, "run": 3}
 
 
 def load_frames(folder: Path) -> torch.Tensor:
