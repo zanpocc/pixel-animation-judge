@@ -201,10 +201,11 @@ def main():
     # 一旦漂到 -10 以下就全压成 0.0，看不出区别，只作参考。
     model.eval()
     with torch.no_grad():
-        from judge_model import to_score
+        from judge_model import DIM_ZH, diagnose, to_score
         import statistics
         from collections import defaultdict
         per_corr = defaultdict(lambda: [0, 0])  # 破坏类型 -> [分开数, 总数]
+        examples = {}  # 破坏类型 -> 第一条坏样本的 (最差帧, 最差分项, 诊断文本)
         good_raw_all, bad_raw_all = [], []
         for g, gm, b, bm, corrs, acts in dl:
             fps = torch.full((g.shape[0],), args.fps, device=device)
@@ -218,12 +219,18 @@ def main():
                 per_corr[c][1] += 1
                 if a > b:
                     per_corr[c][0] += 1
+            for c, dg in zip(corrs, diagnose(ob)):
+                examples.setdefault(c, dg)
         correct = sum(1 for a, b in zip(good_raw_all, bad_raw_all) if a > b)
         print(f"成对准确率（按原始分，全量）：{correct}/{len(good_raw_all)}")
         print(f"原始分均值：好 {statistics.fmean(good_raw_all):.2f}，坏 {statistics.fmean(bad_raw_all):.2f}")
         for c in sorted(per_corr):
             ok, n = per_corr[c]
             print(f"  {c:14s} {ok}/{n} 分开")
+        print("坏样本诊断示例（每种破坏取第一条）：")
+        for c in sorted(examples):
+            wf, wd, text = examples[c]
+            print(f"  {c:14s} 最差帧 {wf + 1}（{DIM_ZH[wd]}最低）：{text}")
 
 
 if __name__ == "__main__":

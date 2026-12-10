@@ -1,13 +1,16 @@
 """Judge v1：帧序列打分模型。
 
 输入：一组帧（数量可变，128x128 RGB）+ 动作 id + fps。
-输出：总分（0-100）、5 个分项分、最差帧分布。
+输出：总分（0-100）、5 个分项分、最差帧分布、一句话诊断文本。
 
 结构：逐帧小 CNN 编码 -> 时序 Transformer（带 padding mask）->
 注意力汇聚 -> 与动作 embedding 融合 -> 多个打分头。
 
 分项：readability（可读性）、consistency（一致性）、loop（循环）、
 physics（物理合理）、style（风格统一）。
+
+诊断文本不是语言模型自由生成的：它是把“最差分项 + 最差帧”
+拼成模板句子，是对分数的解读。等数据多了再考虑学一个文本头。
 """
 import torch
 import torch.nn as nn
@@ -92,3 +95,42 @@ class Judge(nn.Module):
 def to_score(raw: torch.Tensor) -> torch.Tensor:
     """原始分 -> 0-100，方便人读。"""
     return torch.sigmoid(raw) * 100
+
+
+DIM_ZH = {
+    "readability": "可读性",
+    "consistency": "一致性",
+    "loop": "循环",
+    "physics": "物理合理",
+    "style": "风格统一",
+}
+
+# 最差分项 -> 一句话诊断模板，{f} 为最差帧（从 1 开始数）。
+# loop 比较特殊：问题在首尾衔接，不在某一帧，所以模板不带帧号。
+DIAGNOSIS = {
+    "consistency": "第 {f} 帧比例/姿态突变，前后对不上",
+    "loop": "首尾帧接不上，循环会跳一下",
+    "physics": "第 {f} 帧脚步滑动/动作不合物理",
+    "readability": "第 {f} 帧动作不清，看不出在干什么",
+    "style": "第 {f} 帧配色/风格跟其他帧不一致",
+}
+
+
+def diagnose_one(dims: torch.Tensor, frame_bad: torch.Tensor):
+    """单条样本的诊断。dims: (5,)，frame_bad: (T,)，填充帧已 mask 掉。
+
+    最差帧 = frame_bad 最大的那帧；最差分项 = 分项分最低的那项。
+    返回 (最差帧下标 0-based, 最差分项英文名, 诊断文本)。
+    """
+    worst_dim = DIMS[int(dims.argmin().item())]
+    worst_frame = int(frame_bad.argmax().item())
+    text = DIAGNOSIS[worst_dim].format(f=worst_frame + 1)
+    return worst_frame, worst_dim, text
+
+
+def diagnose(out):
+    """forward() 的输出 -> 每条样本 (最差帧, 最差分项, 诊断文本) 的列表。"""
+    dims, fb = out["dims"], out["frame_bad"]
+    if dims.dim() == 1:
+        return [diagnose_one(dims, fb)]
+    return [diagnose_one(dims[i], fb[i]) for i in range(dims.shape[0])]
