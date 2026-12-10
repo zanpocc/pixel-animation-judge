@@ -102,17 +102,21 @@ def main():
 
     for ep in range(args.epochs):
         model.train()
-        tot = 0.0
+        # 注意：这里打印的是每批的平均 loss（总分项 + 分项），不是全 epoch 的和。
+        # 随机水平大约是 3.5/批（总分 0.69 + 每样本 0.5×0.69 的分项，共 8 个样本）。
+        tot = tot_total = tot_dim = n_batches = 0
         for g, gm, b, bm, corrs, acts in dl:
             g, gm, b, bm, acts = g.to(device), gm.to(device), b.to(device), bm.to(device), acts.to(device)
             fps = torch.full((g.shape[0],), args.fps, device=device)
             with torch.amp.autocast("cuda", enabled=device == "cuda"):
                 og = model(g, gm, acts, fps)
                 ob = model(b, bm, acts, fps)
-                loss = ranking_loss(og["total"], ob["total"])
+                loss_total = ranking_loss(og["total"], ob["total"])
+                loss_dim = torch.zeros((), device=device)
                 for i, c in enumerate(corrs):
                     d = DIMS.index(CORRUPTION_TO_DIM[c])
-                    loss = loss + 0.5 * ranking_loss(og["dims"][i, d], ob["dims"][i, d])
+                    loss_dim = loss_dim + 0.5 * ranking_loss(og["dims"][i, d], ob["dims"][i, d])
+                loss = loss_total + loss_dim
             opt.zero_grad()
             if scaler:
                 scaler.scale(loss).backward()
@@ -122,9 +126,13 @@ def main():
                 loss.backward()
                 opt.step()
             tot += loss.item()
+            tot_total += loss_total.item()
+            tot_dim += loss_dim.item()
+            n_batches += 1
             if args.smoke:
                 break
-        print(f"epoch {ep + 1}/{args.epochs}  loss {tot:.3f}")
+        print(f"epoch {ep + 1}/{args.epochs}  loss {tot / n_batches:.3f} "
+              f"(总分 {tot_total / n_batches:.3f} + 分项 {tot_dim / n_batches:.3f})")
         if args.smoke:
             break
 
@@ -134,6 +142,9 @@ def main():
 
     # 快速自查：好样本总分应高于坏样本。按破坏类型逐组打印，
     # 这样能看出哪种破坏被识破了、哪种没分开。
+    # 注意：排序损失只管好坏相对大小，不管绝对值，所以原始分整体漂移
+    # 很正常；必须用原始分比大小。0-100 的分是 sigmoid(原始分)，原始分
+    # 一旦漂到 -10 以下就全压成 0.0，看不出区别，只作参考。
     model.eval()
     with torch.no_grad():
         g, gm, b, bm, corrs, acts = next(iter(dl))
@@ -141,12 +152,16 @@ def main():
         og = model(g.to(device), gm.to(device), acts.to(device), fps)
         ob = model(b.to(device), bm.to(device), acts.to(device), fps)
         from judge_model import to_score
+        good_raw = [float(x) for x in og["total"]]
+        bad_raw = [float(x) for x in ob["total"]]
         good_s = [round(float(x), 1) for x in to_score(og["total"])]
         bad_s = [round(float(x), 1) for x in to_score(ob["total"])]
-        correct = sum(1 for a, b in zip(good_s, bad_s) if a > b)
-        print(f"成对准确率：{correct}/{len(good_s)} 组好样本分高于坏样本")
-        for c, a, b in zip(corrs, good_s, bad_s):
-            print(f"  {c:14s} 好 {a:5.1f}  坏 {b:5.1f}  {'分开' if a > b else '没分开'}")
+        correct = sum(1 for a, b in zip(good_raw, bad_raw) if a > b)
+        import statistics
+        print(f"成对准确率（按原始分）：{correct}/{len(good_raw)} 组好样本分高于坏样本")
+        print(f"原始分均值：好 {statistics.fmean(good_raw):.2f}，坏 {statistics.fmean(bad_raw):.2f}")
+        for c, a, b, sa, sb in zip(corrs, good_raw, bad_raw, good_s, bad_s):
+            print(f"  {c:14s} 好 {a:6.2f}（{sa:5.1f}）  坏 {b:6.2f}（{sb:5.1f}）  {'分开' if a > b else '没分开'}")
 
 
 if __name__ == "__main__":
