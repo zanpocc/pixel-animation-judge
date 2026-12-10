@@ -24,8 +24,53 @@ def split_strip(path: Path, n_frames: int) -> list[Image.Image]:
     return [img.crop((i * fw, 0, (i + 1) * fw, h)) for i in range(n_frames)]
 
 
+def strip_background(frame: Image.Image, tol: int = 12) -> Image.Image:
+    """去掉纯色背景：从四边泛洪，只删与边上颜色相近且连通的像素。
+
+    为什么需要：训练数据大多是透明底（进模型时当黑底），但有些
+    来源是白底不透明图（Margery、alizard 的马）。白底进模型后
+    整个特征都跑偏——alizard 的马好样本在测试里总分约 0 就是
+    这么来的。泛洪只走连通区域，白衣服、白色肚皮这种被轮廓
+    线围住的白色不会被删；四个角颜色不一致（比如角色顶到角）
+    时直接返回原图，不动手。
+    """
+    frame = frame.convert("RGBA")
+    w, h = frame.size
+    px = frame.load()
+    corners = [px[0, 0], px[w - 1, 0], px[0, h - 1], px[w - 1, h - 1]]
+    if any(c[3] == 0 for c in corners):
+        return frame  # 已有透明底，不用处理
+    bg = corners[0]
+    if any(abs(c[i] - bg[i]) > tol for c in corners for i in range(3)):
+        return frame  # 四个角颜色不一致，不是纯色底
+    from collections import deque
+    seen = bytearray(w * h)
+    q = deque()
+    for x in range(w):
+        q.append((x, 0))
+        q.append((x, h - 1))
+    for y in range(h):
+        q.append((0, y))
+        q.append((w - 1, y))
+    while q:
+        x, y = q.popleft()
+        i = y * w + x
+        if seen[i]:
+            continue
+        seen[i] = 1
+        c = px[x, y]
+        if c[3] == 0 or any(abs(c[j] - bg[j]) > tol for j in range(3)):
+            continue
+        px[x, y] = (c[0], c[1], c[2], 0)
+        for nx, ny in ((x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)):
+            if 0 <= nx < w and 0 <= ny < h:
+                q.append((nx, ny))
+    return frame
+
+
 def normalize(frame: Image.Image) -> Image.Image:
-    """等比缩放到 128x128 画布，不足补透明边；最近邻插值。"""
+    """先去纯色背景，再等比缩放到 128x128 画布，不足补透明边；最近邻插值。"""
+    frame = strip_background(frame)
     w, h = frame.size
     scale = CANVAS / max(w, h)
     nw, nh = max(1, int(w * scale)), max(1, int(h * scale))

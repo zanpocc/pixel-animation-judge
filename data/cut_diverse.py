@@ -101,7 +101,11 @@ META_RE = re.compile(
     r"x: (\d+)\s+y: (\d+)\s+width: (\d+)\s+height: (\d+)")
 
 
-def cut_knight(root: Path, out: Path, m2, actions=("walk", "idle", "jump")) -> int:
+def cut_knight(root: Path, out: Path, m2, actions=("walk", "idle", "jump"),
+               action_map: dict | None = None) -> int:
+    """action_map：把图集名映射成训练动作名，比如
+    {"attack1": "attack", "slash": "attack"}——目录名还是 attack1-knight，
+    但 meta.json 里的 action 写 attack，训练时按 attack 的说明打分。"""
     n = 0
     sprites = root / "knight" / "Knight 2D" / "Sprites"
     for action in actions:
@@ -127,7 +131,8 @@ def cut_knight(root: Path, out: Path, m2, actions=("walk", "idle", "jump")) -> i
             canvas = Image.new("RGBA", (256, 256), (0, 0, 0, 0))
             canvas.alpha_composite(cell, ((256 - w) // 2, 246 - h))
             frames.append(canvas)
-        write_group(frames, out / f"{action}-knight", m2, fps=8.0, action=action)
+        write_group(frames, out / f"{action}-knight", m2, fps=8.0,
+                    action=(action_map or {}).get(action, action))
         n += 1
     return n
 

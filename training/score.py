@@ -49,9 +49,10 @@ def score_frames(model, ckpt, device, frames: torch.Tensor,
         out = model(frames.unsqueeze(0).to(device), mask.to(device),
                     spec_ids.to(device), spec_mask.to(device), fps_t.to(device))
     total = float(to_score(out["total"])[0])
+    total_raw = float(out["total"][0])
     dims = {d: float(v) for d, v in zip(ckpt["dims"], to_score(out["dims"][0]))}
     wf, wd, text = diagnose(out)[0]
-    return {"total": total, "dims": dims,
+    return {"total": total, "total_raw": total_raw, "dims": dims,
             "worst_frame": wf, "worst_dim": wd, "diagnosis": text}
     """候选动画 -> (T, 3, 128, 128)，与训练时同一套归一化。"""
     if frames_dir is not None:
@@ -90,7 +91,7 @@ def main():
     r = score_frames(model, ckpt, device, frames, args.action, args.fps)
 
     print(f"动作：{args.action}（{specs[args.action]}）  帧数：{frames.shape[0]}")
-    print(f"总分：{r['total']:.1f} / 100")
+    print(f"总分：{r['total']:.1f} / 100（原始分 {r['total_raw']:.2f}，未见过的数据上总分常被压到 0 或 100，原始分更能看出差距）")
     for d in ckpt["dims"]:
         print(f"  {DIM_ZH[d]:6s} {r['dims'][d]:.1f}")
     print(f"最差帧：第 {r['worst_frame'] + 1} 帧（{DIM_ZH[r['worst_dim']]}最低）")

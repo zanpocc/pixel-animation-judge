@@ -63,14 +63,14 @@ def main():
         for pair in pairs:
             bad = score_frames(model, ckpt, device,
                                load_frames(group / pair["bad"]), score_action, args.fps)
-            bad_scores.append(f"{pair['corruption']} {bad['total']:.1f}")
-            if good["total"] > bad["total"]:
+            bad_scores.append(f"{pair['corruption']} {bad['total']:.1f}({bad['total_raw']:.1f})")
+            if good["total_raw"] > bad["total_raw"]:
                 ok += 1
         total_ok += ok
         total_n += len(pairs)
         flag = "" if score_action == action else f"（借 {score_action} 的说明评，条件错配）"
         print(f"{group.name}（动作 {action}）{flag}："
-              f"好 {good['total']:.1f} | 坏 {', '.join(bad_scores)} | {ok}/{len(pairs)} 分开")
+              f"好 {good['total']:.1f}({good['total_raw']:.1f}) | 坏 {', '.join(bad_scores)} | {ok}/{len(pairs)} 分开")
 
     print(f"合计：{total_ok}/{total_n} 分开")
 

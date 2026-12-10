@@ -71,7 +71,9 @@ def main() -> None:
 
     src, out = Path(args.src), Path(args.out)
     m2 = load_m2_dataset(Path(__file__).parent / "m2-dataset.py")
-    n = cut_knight(src, out, m2, actions=("attack1", "slash", "slash2", "slash3"))
+    n = cut_knight(src, out, m2, actions=("attack1", "slash", "slash2", "slash3"),
+                   action_map={"attack1": "attack", "slash": "attack",
+                               "slash2": "attack", "slash3": "attack"})
     print(f"knight 攻击：{n} 组")
     n = cut_horse(src, out, m2)
     print(f"马：{n} 组")
