@@ -30,8 +30,12 @@ class FrameEncoder(nn.Module):
     def __init__(self, dim: int = 128):
         super().__init__()
         def block(cin, cout):
+            # 注意：不要用 BatchNorm。数据少、batch 小时，模型会在训练模式下
+            # 靠批次统计作弊式地分开好坏样本，换到推理模式分数就塌了
+            # （实测：loss 降到 0.003，但 eval 下好坏样本都是 3.9 分）。
+            # GroupNorm 不依赖 batch，训练和推理行为一致。
             return nn.Sequential(
-                nn.Conv2d(cin, cout, 3, padding=1), nn.BatchNorm2d(cout),
+                nn.Conv2d(cin, cout, 3, padding=1), nn.GroupNorm(8, cout),
                 nn.ReLU(inplace=True), nn.MaxPool2d(2),
             )
         self.net = nn.Sequential(
