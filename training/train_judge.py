@@ -132,16 +132,21 @@ def main():
     torch.save({"state": model.state_dict(), "dims": DIMS}, args.out)
     print(f"已保存：{args.out}")
 
-    # 快速自查：好样本总分应高于坏样本
+    # 快速自查：好样本总分应高于坏样本。按破坏类型逐组打印，
+    # 这样能看出哪种破坏被识破了、哪种没分开。
     model.eval()
     with torch.no_grad():
-        g, gm, b, bm, _, acts = next(iter(dl))
+        g, gm, b, bm, corrs, acts = next(iter(dl))
         fps = torch.full((g.shape[0],), args.fps, device=device)
         og = model(g.to(device), gm.to(device), acts.to(device), fps)
         ob = model(b.to(device), bm.to(device), acts.to(device), fps)
         from judge_model import to_score
-        print("好样本总分：", [round(float(x), 1) for x in to_score(og["total"])])
-        print("坏样本总分：", [round(float(x), 1) for x in to_score(ob["total"])])
+        good_s = [round(float(x), 1) for x in to_score(og["total"])]
+        bad_s = [round(float(x), 1) for x in to_score(ob["total"])]
+        correct = sum(1 for a, b in zip(good_s, bad_s) if a > b)
+        print(f"成对准确率：{correct}/{len(good_s)} 组好样本分高于坏样本")
+        for c, a, b in zip(corrs, good_s, bad_s):
+            print(f"  {c:14s} 好 {a:5.1f}  坏 {b:5.1f}  {'分开' if a > b else '没分开'}")
 
 
 if __name__ == "__main__":
