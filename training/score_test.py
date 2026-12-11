@@ -32,9 +32,14 @@ def main():
     ap.add_argument("--action", help="强制用这个动作的说明打分（见文件头说明）")
     ap.add_argument("--fallback-action", help="某组动作不在检查点里时，借这个动作的说明打分")
     ap.add_argument("--fps", type=float, default=8.0)
+    ap.add_argument("--calib", help="手动校准参数，形如 -19.59,-40.88（只影响显示的总分，不影响排名）")
     args = ap.parse_args()
 
     model, ckpt, device = load_judge(args.model)
+    calib = None
+    if args.calib:
+        g, b = args.calib.split(",")
+        calib = {"good_raw": float(g), "bad_raw": float(b)}
     root = Path(args.test_dir)
     if not root.exists():
         raise SystemExit(
@@ -57,12 +62,12 @@ def main():
                 print(f"{group.name}：跳过，动作 {score_action!r} 不在检查点里。")
                 continue
         good = score_frames(model, ckpt, device,
-                            load_frames(group / "frames"), score_action, args.fps)
+                            load_frames(group / "frames"), score_action, args.fps, calib)
         pairs = json.loads((group / "pairs.json").read_text(encoding="utf-8"))
         ok, bad_scores = 0, []
         for pair in pairs:
             bad = score_frames(model, ckpt, device,
-                               load_frames(group / pair["bad"]), score_action, args.fps)
+                               load_frames(group / pair["bad"]), score_action, args.fps, calib)
             bad_scores.append(f"{pair['corruption']} {bad['total']:.1f}({bad['total_raw']:.1f})")
             if good["total_raw"] > bad["total_raw"]:
                 ok += 1

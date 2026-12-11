@@ -251,6 +251,17 @@ def main():
         correct = sum(1 for a, b in zip(good_raw_all, bad_raw_all) if a > b)
         print(f"成对准确率（按原始分，全量）：{correct}/{len(good_raw_all)}")
         print(f"原始分均值：好 {statistics.fmean(good_raw_all):.2f}，坏 {statistics.fmean(bad_raw_all):.2f}")
+        # 把好坏原始分均值写进检查点，供 score.py 校准 0-100 的分。
+        # 排序损失不管绝对值，原始分整体漂移很正常（这轮好 -19.59、
+        # 坏 -40.88，不校准的话 sigmoid 全压成 0.0）。校准后好样本
+        # 约 90 分、坏样本约 10 分，0-100 才有意义。
+        ckpt = {"state": model.state_dict(), "dims": DIMS,
+                "specs": ACTION_SPECS, "vocab": vocab,
+                "calib": {"good_raw": statistics.fmean(good_raw_all),
+                          "bad_raw": statistics.fmean(bad_raw_all)}}
+        torch.save(ckpt, args.out)
+        print(f"已写入校准参数：好 {ckpt['calib']['good_raw']:.2f}，"
+              f"坏 {ckpt['calib']['bad_raw']:.2f}")
         for c in sorted(per_corr):
             ok, n = per_corr[c]
             print(f"  {c:14s} {ok}/{n} 分开")

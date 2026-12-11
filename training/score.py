@@ -37,8 +37,23 @@ def load_judge(model_path: str):
     return model, ckpt, device
 
 
+def calibrated_total(raw: float, ckpt: dict, calib=None) -> float:
+    """原始分 -> 校准后的 0-100 分。calib 是 (好均值, 坏均值)，
+    来自检查点里的 "calib" 或 --calib 参数。没有校准参数时退回
+    普通 sigmoid。校准后好样本约 90 分、坏样本约 10 分。
+    之所以需要校准：排序损失不管绝对值，原始分整体漂移很正常，
+    这轮好 -19.59、坏 -40.88，不校准的话 sigmoid 全压成 0.0。"""
+    if calib is None:
+        calib = ckpt.get("calib")
+    if calib is None:
+        return float(to_score(torch.tensor([raw]))[0])
+    g, b = calib["good_raw"], calib["bad_raw"]
+    mid, scale = (g + b) / 2, max((g - b) / 4.4, 1e-6)
+    return float(torch.sigmoid(torch.tensor((raw - mid) / scale))) * 100
+
+
 def score_frames(model, ckpt, device, frames: torch.Tensor,
-                 action: str, fps: float = 8.0) -> dict:
+                 action: str, fps: float = 8.0, calib=None) -> dict:
     """给一组帧打分。frames: (T, 3, 128, 128)。返回总分/分项/最差帧/诊断。"""
     specs = ckpt["specs"]
     spec_ids = tokenize_spec(specs[action], ckpt["vocab"]).unsqueeze(0)
@@ -48,8 +63,8 @@ def score_frames(model, ckpt, device, frames: torch.Tensor,
     with torch.no_grad():
         out = model(frames.unsqueeze(0).to(device), mask.to(device),
                     spec_ids.to(device), spec_mask.to(device), fps_t.to(device))
-    total = float(to_score(out["total"])[0])
     total_raw = float(out["total"][0])
+    total = calibrated_total(total_raw, ckpt, calib)
     dims = {d: float(v) for d, v in zip(ckpt["dims"], to_score(out["dims"][0]))}
     wf, wd, text = diagnose(out)[0]
     return {"total": total, "total_raw": total_raw, "dims": dims,
@@ -73,8 +88,10 @@ def main():
     ap.add_argument("--frames", help="帧目录，里面是 frame_*.png")
     ap.add_argument("--strip", help="横向精灵条图片，与 --n-frames 合用")
     ap.add_argument("--n-frames", type=int, default=0)
-    ap.add_argument("--action", required=True, help="idle / walk / jump / run")
+    ap.add_argument("--action", required=True, help="idle / walk / jump / run / attack")
     ap.add_argument("--fps", type=float, default=8.0)
+    ap.add_argument("--calib", help="手动校准参数，好坏原始分均值，形如 -19.59,-40.88。"
+                    "检查点里没有 calib 时用；训练时自查打印的两个数就是。")
     args = ap.parse_args()
 
     if bool(args.frames) == bool(args.strip):
@@ -88,7 +105,11 @@ def main():
     frames = load_candidate(
         Path(args.frames) if args.frames else None,
         Path(args.strip) if args.strip else None, args.n_frames)
-    r = score_frames(model, ckpt, device, frames, args.action, args.fps)
+    calib = None
+    if args.calib:
+        g, b = args.calib.split(",")
+        calib = {"good_raw": float(g), "bad_raw": float(b)}
+    r = score_frames(model, ckpt, device, frames, args.action, args.fps, calib)
 
     print(f"动作：{args.action}（{specs[args.action]}）  帧数：{frames.shape[0]}")
     print(f"总分：{r['total']:.1f} / 100（原始分 {r['total_raw']:.2f}，未见过的数据上总分常被压到 0 或 100，原始分更能看出差距）")
