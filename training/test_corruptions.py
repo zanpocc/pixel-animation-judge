@@ -1,0 +1,90 @@
+"""回归测试：破坏函数在抽帧后仍是真破坏（2026-12-13 的两个坑）。
+
+坑 1：scale_jitter 只改第 2 帧，长序列抽帧到 16 帧后
+坏样本与好样本逐像素相同（332 对里 6 对标签噪声，正好
+对应第二轮 scale_jitter 的 63/69）。
+坑 2：foot_slide 用 i*3 无上限漂移，长序列角色被推出
+画布（Slash2 的 16 个抽样坏帧里 12 个角色基本消失）。
+
+不需要 torch：直接测 data/m2-dataset.py 的破坏函数和
+identical_after_sampling 守卫。跑法（仓库根目录）：
+  py training/test_corruptions.py
+"""
+import importlib.util
+from pathlib import Path
+
+from PIL import Image
+
+
+def load(name: str, path: Path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+ROOT = Path(__file__).resolve().parent.parent
+m2 = load("m2_dataset", ROOT / "data" / "m2-dataset.py")
+combo = load("cut_combo", ROOT / "data" / "cut_combo.py")
+
+
+def synth_frames(n: int) -> list[Image.Image]:
+    """合成帧：一个方块每帧右移 1px、颜色微变，模拟真动画。"""
+    frames = []
+    for i in range(n):
+        im = Image.new("RGBA", (128, 128), (0, 0, 0, 0))
+        x = 20 + (i % 40)
+        for px in range(x, x + 24):
+            for py in range(60, 100):
+                im.putpixel((px, py), (200, 80 + (i % 5) * 10, 60, 255))
+        frames.append(im)
+    return frames
+
+
+def retention(good, bad) -> float:
+    def nz(im):
+        return sum(1 for p in im.convert("RGBA").getdata() if p[3] > 0)
+    return min(nz(b) / max(nz(g), 1) for g, b in zip(good, bad))
+
+
+def main() -> None:
+    # 抽样下标复刻 torch.linspace(0, n-1, 16).long()
+    assert m2.sampled_indices(51) == [0, 3, 6, 10, 13, 16, 20, 23,
+                                      26, 30, 33, 36, 40, 43, 46, 50], \
+        m2.sampled_indices(51)
+    assert m2.sampled_indices(9) == list(range(9))
+
+    for n in (4, 9, 16, 25, 34, 51, 101, 198):
+        frames = synth_frames(n)
+        for name in ("scale_jitter", "foot_slide", "palette_shift",
+                     "shuffle", "loop_break"):
+            bad = m2.CORRUPTIONS[name](frames)
+            assert not m2.identical_after_sampling(frames, bad), \
+                f"n={n} {name} 抽帧后与好样本相同"
+        # foot_slide 不许把角色推出画布：抽样帧像素保留 > 50%
+        bad = m2.CORRUPTIONS["foot_slide"](frames)
+        idx = m2.sampled_indices(n)
+        r = retention([frames[i] for i in idx], [bad[i] for i in idx])
+        assert r > 0.5, f"n={n} foot_slide 最差帧保留 {r:.2f}"
+
+    # 守卫本身：全静止序列倒放抽帧后相同，必须被抓住
+    still = [synth_frames(1)[0].copy() for _ in range(51)]
+    assert m2.identical_after_sampling(still, m2.CORRUPTIONS["shuffle"](still))
+
+    # segment_shuffle：段序轮换 [1,2,3]->[3,1,2]，帧数不变
+    segs = []
+    for c, ln in (((255, 0, 0, 255), 3), ((0, 255, 0, 255), 2), ((0, 0, 255, 255), 4)):
+        seg = []
+        for _ in range(ln):
+            im = Image.new("RGBA", (8, 8), c)
+            seg.append(im)
+        segs.append(seg)
+    out = combo.corrupt_segment_shuffle(segs)
+    colors = [f.getpixel((0, 0)) for f in out]
+    assert colors == [(0, 0, 255, 255)] * 4 + [(255, 0, 0, 255)] * 3 + [(0, 255, 0, 255)] * 2, colors
+
+    print("OK：破坏函数抽帧后仍有效，foot_slide 不出画布，守卫与段序轮换正确")
+
+
+if __name__ == "__main__":
+    main()

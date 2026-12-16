@@ -33,6 +33,9 @@ CORRUPTION_TO_DIM = {
     "foot_slide": "physics",
     "shuffle": "readability",
     "loop_break": "loop",
+    # 连招专属破坏：段落顺序打乱（第三段跑到第一段前面），
+    # 打击的是动作可读性，和整段倒放同类。
+    "segment_shuffle": "readability",
 }
 
 
@@ -45,6 +48,7 @@ ACTION_SPECS = {
     "jump": "跳：先下蹲蓄力再起跳，腾空后下落，落地时下蹲缓冲，身体先升后落",
     "run": "跑：双腿大幅交替摆动，身体前倾，有腾空阶段，速度比走快，首尾相接成循环",
     "attack": "攻击：挥动武器进攻，身体随挥砍发力、转体、收势，动作有明显的起势和收势，不循环",
+    "combo": "连招：连续挥砍进攻，一段接一段，段与段之间动作衔接连贯、发力不断档，最后收势，不循环",
 }
 
 PAD, UNK = "<pad>", "<unk>"

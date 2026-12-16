@@ -13,8 +13,9 @@
 
 注意：分项分目前的监督很弱——每对样本只约束了被破坏的那一项，
 其他项没有约束，所以坏样本上经常是 physics 最低，不管真正被
-破坏的是哪一项。想让诊断说准原因，需要再加一项“未被破坏的分项
-不应该变差”的约束，那是下一步的改进，不是现在这版能给的。
+破坏的是哪一项。train_judge.py 里已经加了“保持”项
+（--preserve-weight，未被破坏的分项坏样本不该比好样本差），
+但手头这个检查点是加之前训的，诊断归因要等下一轮重训后才改善。
 """
 import argparse
 import json
@@ -23,6 +24,7 @@ from pathlib import Path
 import torch
 from PIL import Image
 
+from frame_prep import normalize_frame
 from judge_model import DIM_ZH, Judge, diagnose, to_score, tokenize_spec
 from train_judge import load_frames
 
@@ -69,15 +71,28 @@ def score_frames(model, ckpt, device, frames: torch.Tensor,
     wf, wd, text = diagnose(out)[0]
     return {"total": total, "total_raw": total_raw, "dims": dims,
             "worst_frame": wf, "worst_dim": wd, "diagnosis": text}
-    """候选动画 -> (T, 3, 128, 128)，与训练时同一套归一化。"""
+
+
+def load_candidate(frames_dir, strip, n_frames):
+    """候选动画 -> (T, 3, 128, 128)，与训练时同一套归一化。
+
+    精灵条路径必须走 normalize_frame（去纯色底 + 等比补边），
+    不能直接拉伸到 128x128：白底生成图不去底会被模型整组拒绝
+    （alizard 的马实测过），非方形帧格拉成方形是模型被训练去罚
+    的比例变形。两条路都归一化，分数才只反映动画本身。
+    """
     if frames_dir is not None:
         return load_frames(frames_dir)
-    im = Image.open(strip).convert("RGB")
+    if not n_frames or n_frames < 1:
+        raise SystemExit("--strip 必须配 --n-frames（精灵条里的帧数，>=1）。")
+    im = Image.open(strip).convert("RGBA")
     w, h = im.size
     fw = w // n_frames
+    if fw < 1:
+        raise SystemExit(f"精灵条宽 {w}px 切不出 {n_frames} 帧，帧数是不是写错了？")
     arr = []
     for i in range(n_frames):
-        f = im.crop((i * fw, 0, (i + 1) * fw, h)).resize((128, 128), Image.NEAREST)
+        f = normalize_frame(im.crop((i * fw, 0, (i + 1) * fw, h))).convert("RGB")
         arr.append(torch.from_numpy(__import__("numpy").array(f)).permute(2, 0, 1).float() / 255.0)
     return torch.stack(arr)
 
@@ -88,7 +103,7 @@ def main():
     ap.add_argument("--frames", help="帧目录，里面是 frame_*.png")
     ap.add_argument("--strip", help="横向精灵条图片，与 --n-frames 合用")
     ap.add_argument("--n-frames", type=int, default=0)
-    ap.add_argument("--action", required=True, help="idle / walk / jump / run / attack")
+    ap.add_argument("--action", required=True, help="idle / walk / jump / run / attack / combo（以检查点里的 specs 为准）")
     ap.add_argument("--fps", type=float, default=8.0)
     ap.add_argument("--calib", help="手动校准参数，好坏原始分均值，形如 -19.59,-40.88。"
                     "检查点里没有 calib 时用；训练时自查打印的两个数就是。")

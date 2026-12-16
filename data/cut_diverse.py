@@ -49,6 +49,11 @@ def write_group(frames, outdir: Path, m2, fps: float = 8.0, action: str = None) 
         bad = [m2.normalize(f) for f in fn(frames)]
         if all(a.tobytes() == b.tobytes() for a, b in zip(frames, bad)):
             continue
+        # 抽帧到 16 帧后与好样本相同的破坏是标签噪声，跳过
+        # （见 m2-dataset.py 的 identical_after_sampling）。
+        if m2.identical_after_sampling(frames, bad):
+            print(f"  跳过 {outdir.name} 的 {name}：抽帧后与好样本相同")
+            continue
         bad_dir = outdir / "corrupted" / name
         bad_dir.mkdir(parents=True, exist_ok=True)
         for i, f in enumerate(bad):

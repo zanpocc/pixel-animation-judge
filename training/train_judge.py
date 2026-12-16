@@ -8,6 +8,11 @@
 损失：Bradley-Terry 成对排序。好样本总分要高于坏样本；
 同时坏样本的破坏类型对应的分项也要排在好样本之后。
 （比如 scale_jitter 那组，consistency 分项好 > 坏。）
+另外还有一项“保持”损失：没被破坏的分项，坏样本不该比好样本
+更差——只约束被破坏的那一项时，其他分项自由漂移，诊断时
+“物理合理”会变成万能背锅项（实测：5 种破坏的最差分项全是
+physics）。保持项用 hinge，只罚“变差”，不罚“变好”，也不用
+均方误差硬拉相等（比如 shuffle 也可能轻微影响 loop）。
 
 动作条件是文本：每组从 meta.json（没有就从文件夹名前缀）
 读动作名，到 judge_model.py 的 ACTION_SPECS 里取一句中文说明，
@@ -27,15 +32,25 @@ import torch.nn.functional as F
 from PIL import Image
 from torch.utils.data import DataLoader, Dataset
 
+from frame_order import frame_paths
+from frame_prep import normalize_frame
 from judge_model import (ACTION_SPECS, CORRUPTION_TO_DIM, DIMS, Judge,
                          build_vocab, tokenize_spec)
 
 
 def load_frames(folder: Path, max_frames: int = 0) -> torch.Tensor:
-    imgs = sorted(folder.glob("frame_*.png"))
+    # 按帧号数字排，不能按文件名排：字典序下 frame_10 在 frame_2 前面，
+    # 超过 10 帧的序列顺序会全乱（见 frame_order.py）。
+    imgs = frame_paths(folder)
+    if not imgs:
+        raise SystemExit(f"{folder} 里没有 frame_<数字>.png，帧目录是不是指错了？")
     arr = []
     for p in imgs:
-        im = Image.open(p).convert("RGB").resize((128, 128), Image.NEAREST)
+        # 与训练数据落盘同一套归一化（去纯色底 + 等比补边，见
+        # frame_prep.py）。训练帧已是 128x128 透明底，归一化是恒等
+        # 操作；候选帧是白底或非方形时，这里把它们拉回训练分布，
+        # 不让预处理差异冒充动画缺陷。
+        im = normalize_frame(Image.open(p)).convert("RGB")
         t = torch.from_numpy(__import__("numpy").array(im)).permute(2, 0, 1).float() / 255.0
         arr.append(t)
     frames = torch.stack(arr)  # (T, 3, 128, 128)
@@ -51,6 +66,9 @@ def load_frames(folder: Path, max_frames: int = 0) -> torch.Tensor:
 class PairDataset(Dataset):
     def __init__(self, root: Path, vocab, max_frames: int = 0):
         self.pairs = []
+        # 与 pairs 同序的 (组名, 动作, 破坏) 元信息，自查时按
+        # 动作拆分准确率用（全量 0.97 看不出哪个动作在拖后腿）。
+        self.pair_meta = []
         for group in sorted(root.iterdir()):
             if not group.is_dir():
                 continue
@@ -73,6 +91,7 @@ class PairDataset(Dataset):
             for pair in json.loads(pj.read_text(encoding="utf-8")):
                 bad = load_frames(group / pair["bad"], max_frames)
                 self.pairs.append((good, bad, pair["corruption"], spec_ids))
+                self.pair_meta.append((group.name, action, pair["corruption"]))
 
     def __len__(self):
         return len(self.pairs)
@@ -118,6 +137,8 @@ def main():
                     help="每条序列最多保留的帧数，超出的均匀抽帧（0=不抽）")
     ap.add_argument("--eval-every", type=int, default=5,
                     help="每隔多少轮做一次全量准确率评估")
+    ap.add_argument("--preserve-weight", type=float, default=0.5,
+                    help="保持项权重：未被破坏的分项，坏样本比好样本差时才罚")
     ap.add_argument("--smoke", action="store_true")
     ap.add_argument("--out", default="training/judge_v1.pt")
     args = ap.parse_args()
@@ -129,6 +150,9 @@ def main():
         raise SystemExit(f"{args.data_dir} 里没有成对数据，先用 data/m2-dataset.py 生成。")
     print(f"成对样本：{len(ds)} 组，设备：{device}")
     dl = DataLoader(ds, batch_size=args.batch_size, shuffle=True, collate_fn=collate)
+    # 评估用不打乱的 loader：输出顺序与 ds.pair_meta 对齐，
+    # 自查才能把每对的对错归到具体动作和组上。
+    eval_dl = DataLoader(ds, batch_size=args.batch_size, shuffle=False, collate_fn=collate)
     model = Judge(vocab_size=len(vocab)).to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr)
     # 余弦退火：学习率随 epoch 衰减到 0，减少后期震荡发散。
@@ -140,7 +164,7 @@ def main():
         model.eval()
         correct = total = 0
         with torch.no_grad():
-            for g, gm, b, bm, _, s_ids, s_mask in dl:
+            for g, gm, b, bm, _, s_ids, s_mask in eval_dl:
                 g, gm, b, bm = g.to(device), gm.to(device), b.to(device), bm.to(device)
                 s_ids, s_mask = s_ids.to(device), s_mask.to(device)
                 fps = torch.full((g.shape[0],), args.fps, device=device)
@@ -155,10 +179,11 @@ def main():
 
     for ep in range(args.epochs):
         model.train()
-        # 注意：这里打印的是每批的平均 loss（总分项 + 分项），不是全 epoch 的和。
-        # 随机水平大约是 1.0/批（总分 0.69 + 分项 0.5×0.69）。
+        # 注意：这里打印的是每批的平均 loss（总分项 + 分项 + 保持项），
+        # 不是全 epoch 的和。随机水平大约是 1.4/批
+        # （总分 0.69 + 分项 0.5×0.69 + 保持 0.5×0.69）。
         # 分项损失是按样本平均的，不随 batch 变大而变大。
-        tot = tot_total = tot_dim = n_batches = 0
+        tot = tot_total = tot_dim = tot_preserve = n_batches = 0
         for g, gm, b, bm, corrs, s_ids, s_mask in dl:
             g, gm, b, bm = g.to(device), gm.to(device), b.to(device), bm.to(device)
             s_ids, s_mask = s_ids.to(device), s_mask.to(device)
@@ -168,11 +193,19 @@ def main():
                 ob = model(b, bm, s_ids, s_mask, fps)
                 loss_total = ranking_loss(og["total"], ob["total"])
                 loss_dim = torch.zeros((), device=device)
+                loss_preserve = torch.zeros((), device=device)
                 for i, c in enumerate(corrs):
                     d = DIMS.index(CORRUPTION_TO_DIM[c])
                     loss_dim = loss_dim + 0.5 * ranking_loss(og["dims"][i, d], ob["dims"][i, d])
+                    # 保持项：其余 4 个分项，坏样本不该比好样本差。
+                    # 把坏样本当“好”方、好样本当“坏”方排一次：
+                    # 坏 >= 好时损失趋近 0，坏 < 好时才罚。
+                    others = [j for j in range(len(DIMS)) if j != d]
+                    loss_preserve = loss_preserve + ranking_loss(
+                        ob["dims"][i, others], og["dims"][i, others])
                 loss_dim = loss_dim / len(corrs)
-                loss = loss_total + loss_dim
+                loss_preserve = loss_preserve / len(corrs)
+                loss = loss_total + loss_dim + args.preserve_weight * loss_preserve
             opt.zero_grad()
             if scaler:
                 scaler.scale(loss).backward()
@@ -188,6 +221,7 @@ def main():
             tot += loss.item()
             tot_total += loss_total.item()
             tot_dim += loss_dim.item()
+            tot_preserve += loss_preserve.item()
             n_batches += 1
             if args.smoke:
                 break
@@ -202,12 +236,14 @@ def main():
                 best_acc, best_ep = acc, ep + 1
                 best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
             print(f"epoch {ep + 1}/{args.epochs}  loss {tot / n_batches:.3f} "
-                  f"(总分 {tot_total / n_batches:.3f} + 分项 {tot_dim / n_batches:.3f})  "
+                  f"(总分 {tot_total / n_batches:.3f} + 分项 {tot_dim / n_batches:.3f} "
+                  f"+ 保持 {tot_preserve / n_batches:.3f})  "
                   f"全量准确率 {acc:.2f}（最佳 {best_acc:.2f} @ epoch {best_ep}）")
         else:
             best_txt = f"{best_acc:.2f} @ epoch {best_ep}" if best_ep > 0 else "暂无"
             print(f"epoch {ep + 1}/{args.epochs}  loss {tot / n_batches:.3f} "
-                  f"(总分 {tot_total / n_batches:.3f} + 分项 {tot_dim / n_batches:.3f})  "
+                  f"(总分 {tot_total / n_batches:.3f} + 分项 {tot_dim / n_batches:.3f} "
+                  f"+ 保持 {tot_preserve / n_batches:.3f})  "
                   f"（本轮未评估，最佳 {best_txt}）")
         if args.smoke:
             break
@@ -232,9 +268,14 @@ def main():
         import statistics
         from collections import defaultdict
         per_corr = defaultdict(lambda: [0, 0])  # 破坏类型 -> [分开数, 总数]
+        per_action = defaultdict(lambda: [0, 0])  # 动作 -> [分开数, 总数]
+        attr = defaultdict(lambda: [0, 0])  # 破坏类型 -> [归因对数, 总数]
         examples = {}  # 破坏类型 -> 第一条坏样本的 (最差帧, 最差分项, 诊断文本)
         good_raw_all, bad_raw_all = [], []
-        for g, gm, b, bm, corrs, s_ids, s_mask in dl:
+        meta_offset = 0
+        for g, gm, b, bm, corrs, s_ids, s_mask in eval_dl:
+            batch_meta = ds.pair_meta[meta_offset:meta_offset + len(corrs)]
+            meta_offset += len(corrs)
             fps = torch.full((g.shape[0],), args.fps, device=device)
             og = model(g.to(device), gm.to(device), s_ids.to(device), s_mask.to(device), fps)
             ob = model(b.to(device), bm.to(device), s_ids.to(device), s_mask.to(device), fps)
@@ -246,8 +287,19 @@ def main():
                 per_corr[c][1] += 1
                 if a > b:
                     per_corr[c][0] += 1
+            for (_, act, _), a, b in zip(batch_meta, good_raw, bad_raw):
+                per_action[act][1] += 1
+                if a > b:
+                    per_action[act][0] += 1
             for c, dg in zip(corrs, diagnose(ob)):
                 examples.setdefault(c, dg)
+                # 归因：坏样本的最差分项等于该破坏对应的分项才算对。
+                # 上一轮示例里 5 种破坏的最差分项全是 physics，
+                # 只有 foot_slide 蒙对；保持项就是为了修这个，
+                # 看这行数有没有涨上去。
+                attr[c][1] += 1
+                if dg[1] == CORRUPTION_TO_DIM[c]:
+                    attr[c][0] += 1
         correct = sum(1 for a, b in zip(good_raw_all, bad_raw_all) if a > b)
         print(f"成对准确率（按原始分，全量）：{correct}/{len(good_raw_all)}")
         print(f"原始分均值：好 {statistics.fmean(good_raw_all):.2f}，坏 {statistics.fmean(bad_raw_all):.2f}")
@@ -265,6 +317,14 @@ def main():
         for c in sorted(per_corr):
             ok, n = per_corr[c]
             print(f"  {c:14s} {ok}/{n} 分开")
+        print("按动作拆分（哪个动作在拖后腿看这里）：")
+        for act in sorted(per_action):
+            ok, n = per_action[act]
+            print(f"  {act:14s} {ok}/{n} 分开")
+        print("诊断归因（最差分项 = 破坏对应的分项才算对）：")
+        for c in sorted(attr):
+            ok, n = attr[c]
+            print(f"  {c:14s} {ok}/{n} 归因正确")
         print("坏样本诊断示例（每种破坏取第一条）：")
         for c in sorted(examples):
             wf, wd, text = examples[c]

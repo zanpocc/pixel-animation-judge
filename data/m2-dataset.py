@@ -81,14 +81,29 @@ def normalize(frame: Image.Image) -> Image.Image:
 
 
 def corrupt_scale_jitter(frames: list[Image.Image]) -> list[Image.Image]:
-    """坏样本 1：第 2 帧放大 12%，模拟比例突变。"""
+    """坏样本 1：中间一段帧放大 12%，模拟比例突变。
+
+    不能只改第 2 帧：训练时序列被均匀抽帧到最多 16 帧
+    （train_judge.py 的 --max-frames），超过约 17 帧的序列
+    抽样下标里没有 1，只改第 2 帧的坏样本抽完和好样本
+    逐像素相同，成了分不开的标签噪声。2026-12-13 实测：
+    332 对里 6 对 scale_jitter 抽帧后好坏相同（全是 Knight
+    的长序列），正好对应第二轮 scale_jitter 的 63/69。
+    改成中间一段（从 n//3 起、长约 n//6）整体放大：段宽
+    大于抽样间距，任何长度的序列抽样都会命中；语义是
+    “中段角色突然变大一截”，仍是比例一致性破坏。
+    """
     out = [f.copy() for f in frames]
-    if len(out) > 1:
-        f = out[1]
-        w, h = f.size
-        big = f.resize((int(w * 1.12), int(h * 1.12)), Image.NEAREST)
-        bw, bh = big.size
-        out[1] = big.crop(((bw - w) // 2, (bh - h) // 2, (bw + w) // 2, (bh + h) // 2))
+    n = len(out)
+    if n > 1:
+        start = n // 3
+        end = min(n, start + max(1, n // 6))
+        for i in range(start, end):
+            f = out[i]
+            w, h = f.size
+            big = f.resize((int(w * 1.12), int(h * 1.12)), Image.NEAREST)
+            bw, bh = big.size
+            out[i] = big.crop(((bw - w) // 2, (bh - h) // 2, (bw + w) // 2, (bh + h) // 2))
     return out
 
 
@@ -103,12 +118,23 @@ def corrupt_palette_shift(frames: list[Image.Image]) -> list[Image.Image]:
 
 
 def corrupt_foot_slide(frames: list[Image.Image]) -> list[Image.Image]:
-    """坏样本 3：每帧横向错位递增，模拟脚打滑 / 位置漂移。"""
+    """坏样本 3：横向位置随帧递增漂移，模拟脚打滑 / 位置漂移。
+
+    总漂移固定 24px、按帧数均摊，不能用 i*3 无上限递增：
+    128px 画布上 i*3 到第 40 帧就把角色整幅推出画布。
+    2026-12-13 实测：69 组里 13 组的抽样坏帧像素保留
+    不足一半，Slash2（101 帧）16 个抽样帧里 12 个角色
+    基本消失——模型学到的是“角色消失=物理差”，不是打滑。
+    24px 总漂移在 9 帧序列上恰好是每帧 3px，和旧版一致；
+    长序列则变成缓慢漂移，角色始终在画布内。
+    """
     out = []
+    n = len(frames)
     for i, f in enumerate(frames):
         w, h = f.size
+        shift = round(24 * i / max(n - 1, 1))
         shifted = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-        shifted.paste(f, (i * 3, 0))
+        shifted.paste(f, (shift, 0))
         out.append(shifted)
     return out
 
@@ -144,6 +170,29 @@ CORRUPTIONS = {
 }
 
 
+def sampled_indices(n: int, max_frames: int = 16) -> list[int]:
+    """复刻 train_judge.py 的均匀抽帧下标：torch.linspace(0, n-1, 16).long()。
+
+    linspace 在 float32 下计算、long() 向零截断；这里用同样的
+    float32 运算，避免边界下标差一位。
+    """
+    if n <= max_frames:
+        return list(range(n))
+    import numpy as np
+    return [int(x) for x in np.linspace(0, n - 1, max_frames, dtype=np.float32)]
+
+
+def identical_after_sampling(good: list[Image.Image], bad: list[Image.Image],
+                             max_frames: int = 16) -> bool:
+    """抽帧后好坏是否逐像素相同。相同就是标签噪声：排序损失
+    要求好>坏，但两份张量一模一样，模型永远分不开，只会
+    往训练里灌恒定损失和噪声梯度。生成坏样本时用它守卫：
+    抽帧后相同的破坏直接跳过（比如近静止的待机倒放）。
+    """
+    idx = sampled_indices(len(good), max_frames)
+    return all(good[i].tobytes() == bad[i].tobytes() for i in idx)
+
+
 def main() -> None:
     strip, n_frames, outdir = Path(sys.argv[1]), int(sys.argv[2]), Path(sys.argv[3])
     outdir.mkdir(parents=True, exist_ok=True)
@@ -157,8 +206,13 @@ def main() -> None:
     pairs = []
     for name, fn in CORRUPTIONS.items():
         bad = [normalize(f) for f in fn(frames)]
-        # 破坏后与好样本像素相同（比如 2 帧待机打乱顺序）就跳过，没意义
+        # 破坏后与好样本像素相同（比如 2 帧待机打乱顺序）就跳过，没意义。
+        # 抽帧到 16 帧后相同也要跳过：训练时看到的就是抽帧后的
+        # 张量，抽帧后相同等于没破坏（见 identical_after_sampling）。
         if all(a.tobytes() == b.tobytes() for a, b in zip(frames, bad)):
+            continue
+        if identical_after_sampling(frames, bad):
+            print(f"跳过 {name}：抽帧到 16 帧后与好样本相同，是标签噪声")
             continue
         bad_dir = outdir / "corrupted" / name
         bad_dir.mkdir(parents=True, exist_ok=True)
