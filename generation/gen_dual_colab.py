@@ -26,10 +26,10 @@ import pose_skeletons as ps  # noqa: E402
 # first so the motion description can never be cut off (observed
 # truncation 2026-12-16 with the long character description first).
 PREFIX = (
-    "16-bit pixel art sprite sheet, side view facing right, "
+    "16-bit pixel art sprite, side view facing right, "
     "brown hair, blue jacket, dark blue pants, red scarf hanging down "
-    "the chest, dark shoes, hard edges, white background, "
-    "identical character in every frame."
+    "the chest, dark shoes, hard edges, plain solid black background, "
+    "single character centered."
 )
 ACTIONS = {
     "walk": ("8-frame walk cycle loop: legs alternate stepping forward, "
@@ -39,7 +39,8 @@ ACTIONS = {
              "at the peak, land with a crouch.", 6),
 }
 NEGATIVE = ("front view, three-quarter view, blurry, gradient, "
-            "different character, extra limbs, watermark")
+            "different character, extra limbs, watermark, door, shutter, "
+            "window, panels, scenery, room, wall, background objects")
 
 
 def build_pipe(arm):
@@ -96,6 +97,9 @@ def build_pipe(arm):
     # offload manages device placement itself and the two conflict.
     # Full dual-constraint stack is ~13.4G, tight on a 16G T4, so
     # model cpu offload is the safe route.
+    # Model-level offload first (fast); sequential was only needed when
+    # the fp32 VAE decode spiked RAM. With the fp16-fix VAE + tiling,
+    # model offload fits T4 (smoke strip mode OOMed pre-fp16-VAE).
     pipe.enable_model_cpu_offload()
     # VAE tiling: full-strip fp32 decode OOM-killed the process on T4
     # (exit -9 after 28/28 steps, 2026-12-16).
@@ -104,6 +108,31 @@ def build_pipe(arm):
     # processors on current diffusers (encoder_hidden_states arrives as
     # a tuple -> AttributeError, observed 2026-12-16). Do not re-add.
     return pipe
+
+
+def gen_frame(pipe, arm, action, frame_idx, seed, reference, cn_scale):
+    """One 256x256 frame from its single-frame skeleton (batch-5 fix:
+    strip-mode generation produced scenery backgrounds + drifting
+    cells; per-frame keeps every cell exact)."""
+    import torch
+    sentence, n = ACTIONS[action]
+    prompt = f"{sentence} {PREFIX} frame {frame_idx + 1} of {n}."
+    frames = ps.ACTIONS[action]()
+    skeleton = ps.render_strip([frames[frame_idx]])
+    kwargs = dict(
+        prompt=prompt, negative_prompt=NEGATIVE,
+        width=256, height=256, num_inference_steps=28,
+        guidance_scale=7.0,
+        generator=torch.Generator("cuda").manual_seed(seed * 100 + frame_idx),
+    )
+    if arm in ("B", "C"):
+        kwargs["image"] = skeleton
+        kwargs["controlnet_conditioning_scale"] = cn_scale
+    if arm in ("A", "B"):
+        embeds = pipe.prepare_ip_adapter_image_embeds(
+            [reference], None, "cuda", 1, True)
+        kwargs["ip_adapter_image_embeds"] = embeds
+    return pipe(**kwargs).images[0]
 
 
 def gen_strip(pipe, arm, action, seed, reference, cn_scale):
@@ -138,11 +167,22 @@ def main():
     ap.add_argument("--cn-scale", type=float, default=0.8)
     ap.add_argument("--smoke", action="store_true",
                     help="B-arm jump, 1 seed, cn-scale sweep 0.6/0.8/1.0")
+    ap.add_argument("--frame-test", action="store_true",
+                    help="one B-arm jump frame (timing/OOM check)")
     args = ap.parse_args()
 
     from PIL import Image
     reference = Image.open(args.reference).convert("RGB")
     os.makedirs(args.out, exist_ok=True)
+
+    if args.frame_test:
+        import time
+        pipe = build_pipe("B")
+        t0 = time.time()
+        img = gen_frame(pipe, "B", "jump", 3, 0, reference, 0.8)
+        img.save(os.path.join(args.out, "frame-test.png"))
+        print(f"frame-test ok in {time.time() - t0:.1f}s", flush=True)
+        return
 
     if args.smoke:
         import torch
@@ -155,14 +195,23 @@ def main():
             torch.cuda.empty_cache()
         return
 
+    # Full batch: per-frame generation, strips assembled locally.
+    from PIL import Image as PILImage
     for arm in ("A", "B", "C"):
         pipe = build_pipe(arm)
         for action in ACTIONS:
+            _, n = ACTIONS[action]
             for seed in range(4):
-                img = gen_strip(pipe, arm, action, seed, reference, args.cn_scale)
+                strip = PILImage.new("RGB", (256 * n, 256))
+                for fi in range(n):
+                    fr = gen_frame(pipe, arm, action, fi, seed,
+                                   reference, args.cn_scale)
+                    strip.paste(fr, (256 * fi, 0))
+                    fr.save(os.path.join(
+                        args.out, f"{arm}-{action}-s{seed}-f{fi}.png"))
                 p = os.path.join(args.out, f"{arm}-{action}-s{seed}.png")
-                img.save(p)
-                print("wrote", p)
+                strip.save(p)
+                print("wrote", p, flush=True)
         del pipe
 
 
