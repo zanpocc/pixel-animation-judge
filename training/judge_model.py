@@ -155,11 +155,14 @@ class Judge(nn.Module):
         self.pool_query = nn.Parameter(torch.randn(1, 1, frame_dim))
         self.text_enc = TextEncoder(vocab_size)
         fused = frame_dim + 32 + 1  # 序列向量 + 动作文本 + fps
-        # Round-5 fix: total is computed FROM dims (learned softmax
-        # weights), no free total head. Round 4 showed the free total
-        # head diverging from dim heads on generated candidates
-        # (total 98.6 with dims near zero).
+        # Round-5: free total head kept, but anchored to the dims by a
+        # consistency loss in train_judge.py. Pure total-from-dims
+        # collapsed to action-only constants (preserve loss +
+        # total-from-dims has a degenerate optimum); the round-4 free
+        # head diverged on OOD candidates. Anchoring gets both:
+        # total learns frame signal, but cannot drift away from dims.
         self.dim_weights = nn.Parameter(torch.zeros(len(DIMS)))
+        self.total_head = nn.Sequential(nn.Linear(fused, 64), nn.ReLU(), nn.Linear(64, 1))
         self.dim_head = nn.Sequential(nn.Linear(fused, 64), nn.ReLU(), nn.Linear(64, len(DIMS)))
         self.frame_head = nn.Linear(frame_dim, 1)  # 每帧一个“坏程度”分数
 
@@ -178,13 +181,15 @@ class Judge(nn.Module):
                           fps.unsqueeze(1).float() / 30.0], dim=1)
         fused = torch.cat([pooled, cond], dim=1)
         dims = self.dim_head(fused)                          # (B, 5)
+        total = self.total_head(fused).squeeze(-1)          # (B,)
         w = torch.softmax(self.dim_weights, dim=0)
-        total = (dims * w).sum(dim=1) * len(DIMS)            # (B,)
+        dims_total = (dims * w).sum(dim=1) * len(DIMS)      # anchor target
         # 注意：混合精度下 frame_head 输出是 float16，-1e9 会溢出，
         # 先转 float32 再填 -1e9。
         frame_bad = self.frame_head(feats).squeeze(-1).float()  # (B, T)
         frame_bad = frame_bad.masked_fill(~mask, -1e9)
-        return {"total": total, "dims": dims, "frame_bad": frame_bad}
+        return {"total": total, "dims": dims, "frame_bad": frame_bad,
+                "dims_total": dims_total}
 
 
 def to_score(raw: torch.Tensor) -> torch.Tensor:

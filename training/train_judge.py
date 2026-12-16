@@ -206,7 +206,14 @@ def main():
                         ob["dims"][i, others], og["dims"][i, others])
                 loss_dim = loss_dim / len(corrs)
                 loss_preserve = loss_preserve / len(corrs)
-                loss = loss_total + loss_dim + args.preserve_weight * loss_preserve
+                # 一致性锚：总分不能偏离分项加权和太远（第四轮总分
+                # 98.6 而分项近 0 的背离就死在这里）。
+                loss_anchor = torch.nn.functional.mse_loss(
+                    og["total"], og["dims_total"]) + torch.nn.functional.mse_loss(
+                    ob["total"], ob["dims_total"])
+                loss = (loss_total + loss_dim
+                        + args.preserve_weight * loss_preserve
+                        + 0.05 * loss_anchor)
             opt.zero_grad()
             if scaler:
                 scaler.scale(loss).backward()

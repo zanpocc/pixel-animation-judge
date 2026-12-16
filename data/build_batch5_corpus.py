@@ -77,6 +77,8 @@ def strip_bg(frame: Image.Image) -> Image.Image:
         m = lab == (1 + int(np.argmax(sizes)))
     rgba = np.dstack([np.array(frame.convert("RGB")),
                       (m * 255).astype(np.uint8)])
+    rgba[~m, :3] = 0  # load_frames converts RGBA->RGB ignoring alpha;
+    # transparent pixels must be black or backgrounds leak back in.
     return Image.fromarray(rgba, "RGBA")
 
 
