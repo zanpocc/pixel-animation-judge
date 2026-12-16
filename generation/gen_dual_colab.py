@@ -48,13 +48,15 @@ def build_pipe(arm):
     from diffusers import ControlNetModel, StableDiffusionXLControlNetPipeline
     from transformers import CLIPVisionModelWithProjection
 
-    # IP-Adapter Plus SDXL (vit-h) needs the ViT-H image encoder, NOT the
-    # SDXL default ViT-bigG encoder; without it load_ip_adapter fails /
-    # mismatches projection dims. Load it explicitly (diffusers docs).
+    # IP-Adapter Plus SDXL (vit-h) needs the ViT-H image encoder at
+    # models/image_encoder (1280-dim). sdxl_models/image_encoder is the
+    # ViT-bigG encoder (1664-dim) for the non-Plus SDXL adapter and
+    # crashes the Plus projection (verified by runtime error 2026-12-16:
+    # mat1 514x1664 vs mat2 1280x1280).
     image_encoder = None
     if arm in ("A", "B"):
         image_encoder = CLIPVisionModelWithProjection.from_pretrained(
-            "h94/IP-Adapter", subfolder="sdxl_models/image_encoder",
+            "h94/IP-Adapter", subfolder="models/image_encoder",
             torch_dtype=torch.float16)
 
     cn = None
