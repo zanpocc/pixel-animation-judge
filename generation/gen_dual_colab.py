@@ -46,24 +46,52 @@ NEGATIVE = ("front view, three-quarter view, blurry, gradient, "
 def build_pipe(arm):
     import torch
     from diffusers import ControlNetModel, StableDiffusionXLControlNetPipeline
+    from transformers import CLIPVisionModelWithProjection
+
+    # IP-Adapter Plus SDXL (vit-h) needs the ViT-H image encoder, NOT the
+    # SDXL default ViT-bigG encoder; without it load_ip_adapter fails /
+    # mismatches projection dims. Load it explicitly (diffusers docs).
+    image_encoder = None
+    if arm in ("A", "B"):
+        image_encoder = CLIPVisionModelWithProjection.from_pretrained(
+            "h94/IP-Adapter", subfolder="sdxl_models/image_encoder",
+            torch_dtype=torch.float16)
 
     cn = None
     if arm in ("B", "C"):
         cn = ControlNetModel.from_pretrained(
             "xinsir/controlnet-openpose-sdxl-1.0", torch_dtype=torch.float16)
-    pipe = StableDiffusionXLControlNetPipeline.from_pretrained(
-        "stabilityai/stable-diffusion-xl-base-1.0",
-        controlnet=cn, torch_dtype=torch.float16, variant="fp16")
+    # Arm A has no ControlNet: StableDiffusionXLControlNetPipeline with
+    # controlnet=None is not a supported construction, so use the plain
+    # SDXL pipeline there.
+    if arm == "A":
+        from diffusers import StableDiffusionXLPipeline
+        pipe = StableDiffusionXLPipeline.from_pretrained(
+            "stabilityai/stable-diffusion-xl-base-1.0",
+            image_encoder=image_encoder,
+            torch_dtype=torch.float16, variant="fp16")
+    else:
+        pipe = StableDiffusionXLControlNetPipeline.from_pretrained(
+            "stabilityai/stable-diffusion-xl-base-1.0",
+            controlnet=cn, image_encoder=image_encoder,
+            torch_dtype=torch.float16, variant="fp16")
+    # nerijs/pixel-art-xl ships only pixel-art-xl.safetensors (verified
+    # via HF API 2026-12-16); the v1.1 filename exists only in mirrors
+    # and would 404 here.
     pipe.load_lora_weights("nerijs/pixel-art-xl",
-                           weight_name="pixel-art-xl-v1.1.safetensors")
+                           weight_name="pixel-art-xl.safetensors")
     pipe.fuse_lora(lora_scale=0.9)
     if arm in ("A", "B"):
         pipe.load_ip_adapter(
             "h94/IP-Adapter", subfolder="sdxl_models",
             weight_name="ip-adapter-plus_sdxl_vit-h.safetensors")
         pipe.set_ip_adapter_scale(0.7)
-    pipe.to("cuda")
+    # Do NOT call pipe.to("cuda") before enable_model_cpu_offload():
+    # offload manages device placement itself and the two conflict.
+    # Full dual-constraint stack is ~13.4G, tight on a 16G T4, so
+    # model cpu offload is the safe route.
     pipe.enable_model_cpu_offload()
+    pipe.enable_attention_slicing()
     return pipe
 
 
