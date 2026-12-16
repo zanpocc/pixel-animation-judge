@@ -1,0 +1,125 @@
+"""Batch-5 dual-constraint generation driver (Colab T4, diffusers).
+
+Arms: A = IP-Adapter reference only, B = reference + OpenPose ControlNet,
+C = ControlNet only. Design + pre-registered criteria:
+docs/generation-dual-constraint.md. Skeletons: data/pose_skeletons.py.
+
+UNTESTED on GPU as of 2026-12-16. Run --smoke first (one B-arm jump strip,
+ControlNet strength sweep) and eyeball view consistency before the full
+24-strip batch.
+
+Usage (Colab):
+    pip install -q diffusers transformers accelerate
+    python generation/gen_dual_colab.py --smoke \
+        --reference concept-scarf-fix.png --out out/
+    python generation/gen_dual_colab.py \
+        --reference concept-scarf-fix.png --out out/ --cn-scale 0.8
+"""
+import argparse
+import os
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "data"))
+import pose_skeletons as ps  # noqa: E402
+
+PREFIX = (
+    "16-bit pixel art sprite sheet, side view facing right, "
+    "character about 40px tall per 64px frame, feet on the same baseline "
+    "in every frame, hard edges, no blur, no gradient, pure white background. "
+    "Character: short brown hair, bright blue jacket, dark blue pants, "
+    "red scarf wrapped around the neck with the end hanging down the front "
+    "of the chest to the waist, never flying sideways, dark gray shoes, "
+    "dark outline. Strictly identical proportions, colors and silhouette "
+    "in every frame."
+)
+ACTIONS = {
+    "walk": ("8-frame walk cycle loop: legs alternate stepping forward, "
+             "arms swing opposite the legs, feet land on fixed spots "
+             "without sliding, first and last frame connect seamlessly.", 8),
+    "jump": ("6-frame jump: crouch to launch, airborne with knees tucked "
+             "at the peak, land with a crouch.", 6),
+}
+NEGATIVE = ("front view, three-quarter view, blurry, gradient, "
+            "different character, extra limbs, watermark")
+
+
+def build_pipe(arm):
+    import torch
+    from diffusers import ControlNetModel, StableDiffusionXLControlNetPipeline
+
+    cn = None
+    if arm in ("B", "C"):
+        cn = ControlNetModel.from_pretrained(
+            "xinsir/controlnet-openpose-sdxl-1.0", torch_dtype=torch.float16)
+    pipe = StableDiffusionXLControlNetPipeline.from_pretrained(
+        "stabilityai/stable-diffusion-xl-base-1.0",
+        controlnet=cn, torch_dtype=torch.float16, variant="fp16")
+    pipe.load_lora_weights("nerijs/pixel-art-xl",
+                           weight_name="pixel-art-xl-v1.1.safetensors")
+    pipe.fuse_lora(lora_scale=0.9)
+    if arm in ("A", "B"):
+        pipe.load_ip_adapter(
+            "h94/IP-Adapter", subfolder="sdxl_models",
+            weight_name="ip-adapter-plus_sdxl_vit-h.safetensors")
+        pipe.set_ip_adapter_scale(0.7)
+    pipe.to("cuda")
+    pipe.enable_model_cpu_offload()
+    return pipe
+
+
+def gen_strip(pipe, arm, action, seed, reference, cn_scale):
+    import torch
+    sentence, n = ACTIONS[action]
+    prompt = (f"{PREFIX} {sentence} sprite sheet, {n} frames in a "
+              f"horizontal strip, equal-width cells.")
+    frames = ps.ACTIONS[action]()
+    skeleton = ps.render_strip(frames)
+    kwargs = dict(
+        prompt=prompt, negative_prompt=NEGATIVE,
+        width=256 * n, height=256, num_inference_steps=28,
+        guidance_scale=7.0,
+        generator=torch.Generator("cuda").manual_seed(seed),
+    )
+    if arm in ("B", "C"):
+        kwargs["image"] = skeleton
+        kwargs["controlnet_conditioning_scale"] = cn_scale
+    if arm in ("A", "B"):
+        kwargs["ip_adapter_image"] = reference
+    return pipe(**kwargs).images[0]
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--reference", required=True, help="approved concept art PNG")
+    ap.add_argument("--out", default="out")
+    ap.add_argument("--cn-scale", type=float, default=0.8)
+    ap.add_argument("--smoke", action="store_true",
+                    help="B-arm jump, 1 seed, cn-scale sweep 0.6/0.8/1.0")
+    args = ap.parse_args()
+
+    from PIL import Image
+    reference = Image.open(args.reference).convert("RGB")
+    os.makedirs(args.out, exist_ok=True)
+
+    if args.smoke:
+        pipe = build_pipe("B")
+        for scale in (0.6, 0.8, 1.0):
+            img = gen_strip(pipe, "B", "jump", 0, reference, scale)
+            p = os.path.join(args.out, f"smoke-B-jump-cn{scale}.png")
+            img.save(p)
+            print("wrote", p)
+        return
+
+    for arm in ("A", "B", "C"):
+        pipe = build_pipe(arm)
+        for action in ACTIONS:
+            for seed in range(4):
+                img = gen_strip(pipe, arm, action, seed, reference, args.cn_scale)
+                p = os.path.join(args.out, f"{arm}-{action}-s{seed}.png")
+                img.save(p)
+                print("wrote", p)
+        del pipe
+
+
+if __name__ == "__main__":
+    main()
