@@ -150,7 +150,11 @@ class Judge(nn.Module):
         self.pool_query = nn.Parameter(torch.randn(1, 1, frame_dim))
         self.text_enc = TextEncoder(vocab_size)
         fused = frame_dim + 32 + 1  # 序列向量 + 动作文本 + fps
-        self.total_head = nn.Sequential(nn.Linear(fused, 64), nn.ReLU(), nn.Linear(64, 1))
+        # Round-5 fix: total is computed FROM dims (learned softmax
+        # weights), no free total head. Round 4 showed the free total
+        # head diverging from dim heads on generated candidates
+        # (total 98.6 with dims near zero).
+        self.dim_weights = nn.Parameter(torch.zeros(len(DIMS)))
         self.dim_head = nn.Sequential(nn.Linear(fused, 64), nn.ReLU(), nn.Linear(64, len(DIMS)))
         self.frame_head = nn.Linear(frame_dim, 1)  # 每帧一个“坏程度”分数
 
@@ -168,8 +172,9 @@ class Judge(nn.Module):
         cond = torch.cat([self.text_enc(spec_ids, spec_mask),
                           fps.unsqueeze(1).float() / 30.0], dim=1)
         fused = torch.cat([pooled, cond], dim=1)
-        total = self.total_head(fused).squeeze(-1)          # (B,)
         dims = self.dim_head(fused)                          # (B, 5)
+        w = torch.softmax(self.dim_weights, dim=0)
+        total = (dims * w).sum(dim=1) * len(DIMS)            # (B,)
         # 注意：混合精度下 frame_head 输出是 float16，-1e9 会溢出，
         # 先转 float32 再填 -1e9。
         frame_bad = self.frame_head(feats).squeeze(-1).float()  # (B, T)
