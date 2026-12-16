@@ -163,13 +163,11 @@ def jump_cycle():
     frames.append(p)
 
     p = base_pose()  # 4 peak, knees tucked (feet lift 23 @ ankle)
-    # body dy was -27, which put NOSE at y=-1 and eyes at y=-3: head
-    # keypoints clipped off the top of the cell (seen in rendered
-    # strip 2026-12-16). dy=-21 keeps the head on-canvas; ankles
-    # unchanged so the feet arc is identical, knees raised to match.
-    _shift(p, UPPER + HIPS, dy=-21)
-    _leg(p, "R", 2, ANKLE_Y - 23, 14, 82)
-    _leg(p, "L", -3, ANKLE_Y - 21, 10, 84)
+    # dy=-16 (was -21): at -21 the rendered head cropped at the canvas
+    # top (batch-5 frame-test 2026-12-16); ankles lifted 18 to match.
+    _shift(p, UPPER + HIPS, dy=-16)
+    _leg(p, "R", 2, ANKLE_Y - 18, 14, 88)
+    _leg(p, "L", -3, ANKLE_Y - 16, 10, 90)
     _arm(p, "R", 16, 58, elbow_y=48)
     _arm(p, "L", -10, 58, elbow_y=48)
     frames.append(p)
