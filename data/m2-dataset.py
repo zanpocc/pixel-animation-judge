@@ -251,6 +251,45 @@ def corrupt_arc_break(frames: list[Image.Image]) -> list[Image.Image]:
     return out
 
 
+def corrupt_arc_jitter(frames: list[Image.Image]) -> list[Image.Image]:
+    """坏样本 10：每帧随机上下抖动，毁掉平滑的脚底高度曲线。
+
+    arc_break 只抹掉腾空（跳跃专属且只有 4 对）；生图更常见的
+    物理失败是脚底高度乱跳（基线不稳、腾空帧忽高忽低）。随机
+    ±5px 偏移（确定性种子，保证可复现）让高度曲线变成噪声。
+    脚底高度差 <4px 的序列抖动也看不出，交给守卫跳过。
+    """
+    bottoms = []
+    for f in frames:
+        bbox = f.getchannel("A").getbbox()
+        bottoms.append(bbox[3] if bbox else f.size[1])
+    if not bottoms or max(bottoms) - min(bottoms) < 4:
+        return [f.copy() for f in frames]
+    import random
+    rng = random.Random(20261217)
+    out = []
+    for f in frames:
+        dy = rng.randint(-5, 5)
+        shifted = Image.new("RGBA", f.size, (0, 0, 0, 0))
+        shifted.paste(f, (0, dy))
+        out.append(shifted)
+    return out
+
+
+def corrupt_loop_stutter(frames: list[Image.Image]) -> list[Image.Image]:
+    """坏样本 11：抽掉第 2 帧、末帧复制一份，循环点相位跳一格。
+
+    loop_break（末帧换第 2 帧）太粗；生图循环失败更常见的是
+    周期相位错位一格：动作本身连贯，但首尾衔接时跳半拍。
+    抽帧+补帧保持帧数不变，只动相位。
+    """
+    if len(frames) < 4:
+        return [f.copy() for f in frames]
+    out = [frames[0].copy()] + [f.copy() for f in frames[2:]]
+    out.append(frames[-1].copy())
+    return out
+
+
 CORRUPTIONS = {
     "scale_jitter": corrupt_scale_jitter,
     "palette_shift": corrupt_palette_shift,
@@ -261,6 +300,8 @@ CORRUPTIONS = {
     "half_cycle": corrupt_half_cycle,
     "static_pose": corrupt_static_pose,
     "arc_break": corrupt_arc_break,
+    "arc_jitter": corrupt_arc_jitter,
+    "loop_stutter": corrupt_loop_stutter,
 }
 
 

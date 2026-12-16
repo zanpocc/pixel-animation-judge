@@ -44,6 +44,11 @@ CORRUPTION_TO_DIM = {
     "half_cycle": "readability",
     "static_pose": "readability",
     "arc_break": "physics",
+    # 第五轮（2026-12-17）：arc_break 只有 4 对，物理维度样本
+    # 太少；arc_jitter（脚底高度乱跳）覆盖走/跑的基线不稳。
+    # loop_stutter 是比 loop_break 更细的循环相位错位。
+    "arc_jitter": "physics",
+    "loop_stutter": "loop",
 }
 
 

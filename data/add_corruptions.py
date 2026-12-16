@@ -23,7 +23,8 @@ from pathlib import Path
 
 from PIL import Image
 
-NEW = ("segment_repeat", "half_cycle", "static_pose", "arc_break")
+NEW = ("segment_repeat", "half_cycle", "static_pose", "arc_break",
+       "arc_jitter", "loop_stutter")
 
 
 def load_m2_dataset(script: Path):
