@@ -36,6 +36,14 @@ CORRUPTION_TO_DIM = {
     # 连招专属破坏：段落顺序打乱（第三段跑到第一段前面），
     # 打击的是动作可读性，和整段倒放同类。
     "segment_shuffle": "readability",
+    # 退化动作破坏（2026-12-16 第三轮候选测试后加）：生图失败
+    # 不是像素级粗破坏，而是动作退化——中段冻住、只做半个
+    # 周期、整段静止、跳跃没弧线。Judge 没学过这些，把冻住
+    # 的 walk 打了 97.6 分。
+    "segment_repeat": "readability",
+    "half_cycle": "readability",
+    "static_pose": "readability",
+    "arc_break": "physics",
 }
 
 

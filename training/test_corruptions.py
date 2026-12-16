@@ -71,6 +71,39 @@ def main() -> None:
     still = [synth_frames(1)[0].copy() for _ in range(51)]
     assert m2.identical_after_sampling(still, m2.CORRUPTIONS["shuffle"](still))
 
+    # 退化动作破坏（2026-12-16）：中段冻结 / 半周期 / 整段静止
+    for n in (9, 34, 101):
+        frames = synth_frames(n)
+        assert m2.mean_motion(frames) >= m2.MOTION_THRESHOLD
+        for name in ("segment_repeat", "half_cycle", "static_pose"):
+            bad = m2.CORRUPTIONS[name](frames)
+            assert len(bad) == n
+            assert not m2.identical_after_sampling(frames, bad), \
+                f"n={n} {name} 抽帧后与好样本相同"
+        rep = m2.CORRUPTIONS["segment_repeat"](frames)
+        start, end = n // 4, max(n // 4 + 1, 3 * n // 4)
+        assert all(rep[i].tobytes() == frames[start].tobytes()
+                   for i in range(start, end)), "segment_repeat 中段没冻住"
+    # 近静止序列必须被动作闸门挡下（冻住待机不算坏）
+    assert m2.mean_motion(still) < m2.MOTION_THRESHOLD
+
+    # arc_break：有腾空时脚底压平；没腾空时原样返回（守卫会跳过）
+    jumpy = []
+    for i, lift in enumerate((0, 0, 10, 25, 10, 0)):
+        im = Image.new("RGBA", (128, 128), (0, 0, 0, 0))
+        for px in range(50, 74):
+            for py in range(80 - lift, 120 - lift):
+                im.putpixel((px, py), (200, 80, 60, 255))
+        jumpy.append(im)
+    flat = m2.CORRUPTIONS["arc_break"](jumpy)
+    bottoms = [f.getchannel("A").getbbox()[3] for f in flat]
+    assert len(set(bottoms)) == 1, f"arc_break 脚底没压平：{bottoms}"
+    assert not m2.identical_after_sampling(jumpy, flat)
+    grounded = synth_frames(9)
+    assert m2.identical_after_sampling(
+        grounded, m2.CORRUPTIONS["arc_break"](grounded)), \
+        "arc_break 对贴地序列应原样返回"
+
     # segment_shuffle：段序轮换 [1,2,3]->[3,1,2]，帧数不变
     segs = []
     for c, ln in (((255, 0, 0, 255), 3), ((0, 255, 0, 255), 2), ((0, 0, 255, 255), 4)):

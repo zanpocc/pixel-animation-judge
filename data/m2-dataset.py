@@ -161,12 +161,106 @@ def corrupt_loop_break(frames: list[Image.Image]) -> list[Image.Image]:
     return out
 
 
+def mean_motion(frames: list[Image.Image]) -> float:
+    """相邻帧平均变化像素占比。近静止序列（待机眨眼、呼吸）
+    在 0.1% 量级，真动作（走/跑/跳/攻击）在 1% 以上。"""
+    if len(frames) < 2:
+        return 0.0
+    total = 0.0
+    for a, b in zip(frames, frames[1:]):
+        ba, bb = a.tobytes(), b.tobytes()
+        changed = sum(1 for i in range(0, len(ba), 4)
+                      if ba[i:i + 4] != bb[i:i + 4])
+        total += changed / (a.size[0] * a.size[1])
+    return total / (len(frames) - 1)
+
+
+# 退化动作破坏只对真有动作的序列成立：把近静止待机冻住，
+# 得到的还是个像样待机，标成坏样本是错的。生成时先过
+# mean_motion 闸门（阈值 0.2%），不够动就跳过。
+MOTION_GATED = {"segment_repeat", "half_cycle", "static_pose"}
+MOTION_THRESHOLD = 0.002
+
+
+def corrupt_segment_repeat(frames: list[Image.Image]) -> list[Image.Image]:
+    """坏样本 6：中段帧全部换成该段第一帧，模拟动作冻住。
+
+    来历（2026-12-16 第三轮候选测试）：生图模型做的 walk
+    中间 7 帧是同一个跨步姿势重复，腿不交替。Judge 没见过
+    这种坏法，反而给它 97.6 分（帧间越像越“一致”）。
+    中段冻结是这种失败的像素级签名：一段帧逐像素相同，
+    动作在中段停滞。段长取中间一半，抽帧后仍能命中。
+    """
+    out = [f.copy() for f in frames]
+    n = len(out)
+    if n >= 4:
+        start, end = n // 4, max(n // 4 + 1, 3 * n // 4)
+        for i in range(start, end):
+            out[i] = frames[start].copy()
+    return out
+
+
+def corrupt_half_cycle(frames: list[Image.Image]) -> list[Image.Image]:
+    """坏样本 7：只播前半段、播两遍，模拟动作只做一半。
+
+    走路前半个周期是单侧一步，重复播就是同一条腿反复迈、
+    另一条腿永远不迈——生图 walk 常见的“不交替”失败。
+    跳跃的前半段是蓄力+上升，重复播就是永远不落地。
+    """
+    n = len(frames)
+    if n < 4:
+        return [f.copy() for f in frames]
+    half = max(1, n // 2)
+    return [frames[i % half].copy() for i in range(n)]
+
+
+def corrupt_static_pose(frames: list[Image.Image]) -> list[Image.Image]:
+    """坏样本 8：全部帧换成中间帧，模拟角色摆个姿势不动。
+
+    生图跳跃里出现过“腾空帧站直不动”：单帧看姿势没问题，
+    连起来动作是死的。整段静止是这种失败的极端签名。
+    """
+    if not frames:
+        return []
+    mid = frames[len(frames) // 2]
+    return [mid.copy() for _ in frames]
+
+
+def corrupt_arc_break(frames: list[Image.Image]) -> list[Image.Image]:
+    """坏样本 9：把每帧下移、脚底对齐到最低的那帧，抹掉腾空弧线。
+
+    跳跃的好坏在脚底高度曲线（升-峰-落）；生图跳跃失败时
+    常见脚底高度乱跳或全程贴地。把所有帧脚底压到同一基线，
+    角色变成贴地滑行，弧线消失。只在真有腾空（脚底高度差
+    >=8px）时成立：走路脚底只有 2-4px 起伏，压平了也看不
+    出区别，强行标坏是噪声，所以高度差不足时原样返回，
+    交给 identical_after_sampling 守卫跳过。
+    """
+    bottoms = []
+    for f in frames:
+        bbox = f.getchannel("A").getbbox()
+        bottoms.append(bbox[3] if bbox else f.size[1])
+    if not bottoms or max(bottoms) - min(bottoms) < 8:
+        return [f.copy() for f in frames]
+    base = max(bottoms)
+    out = []
+    for f, b in zip(frames, bottoms):
+        shifted = Image.new("RGBA", f.size, (0, 0, 0, 0))
+        shifted.paste(f, (0, base - b))
+        out.append(shifted)
+    return out
+
+
 CORRUPTIONS = {
     "scale_jitter": corrupt_scale_jitter,
     "palette_shift": corrupt_palette_shift,
     "foot_slide": corrupt_foot_slide,
     "shuffle": corrupt_shuffle,
     "loop_break": corrupt_loop_break,
+    "segment_repeat": corrupt_segment_repeat,
+    "half_cycle": corrupt_half_cycle,
+    "static_pose": corrupt_static_pose,
+    "arc_break": corrupt_arc_break,
 }
 
 
@@ -204,7 +298,11 @@ def main() -> None:
         f.save(good_dir / f"frame_{i}.png")
 
     pairs = []
+    motion = mean_motion(frames)
     for name, fn in CORRUPTIONS.items():
+        if name in MOTION_GATED and motion < MOTION_THRESHOLD:
+            print(f"跳过 {name}：序列太静止（平均变化 {motion:.4%}），冻住也不算坏")
+            continue
         bad = [normalize(f) for f in fn(frames)]
         # 破坏后与好样本像素相同（比如 2 帧待机打乱顺序）就跳过，没意义。
         # 抽帧到 16 帧后相同也要跳过：训练时看到的就是抽帧后的
