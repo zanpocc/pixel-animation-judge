@@ -75,12 +75,13 @@ class PairDataset(Dataset):
             pj = group / "pairs.json"
             if not pj.exists():
                 continue
-            # 动作写在各组 meta.json 里（切帧脚本写）；老数据没有 meta.json
-            # 时退回文件夹名前缀，比如 walk-benchmoth-alien -> walk。
+            # 动作写在各组 meta.json 里（切帧脚本写）；meta.json 缺失或
+            # 没写 action 时退回文件夹名前缀，比如 walk-benchmoth-alien -> walk。
             meta = group / "meta.json"
+            action = None
             if meta.exists():
                 action = json.loads(meta.read_text(encoding="utf-8")).get("action")
-            else:
+            if not action:
                 action = group.name.split("-")[0]
             if action not in ACTION_SPECS:
                 print(f"跳过 {group.name}：动作 {action!r} 没有写说明，"
