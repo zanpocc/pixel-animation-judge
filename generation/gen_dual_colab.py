@@ -76,6 +76,11 @@ def build_pipe(arm):
             "stabilityai/stable-diffusion-xl-base-1.0",
             controlnet=cn, image_encoder=image_encoder,
             torch_dtype=torch.float16, variant="fp16")
+    # fp16-fix VAE: stock SDXL VAE upcasts to fp32 at decode and the
+    # decode spike OOM-killed the process on T4 (exit -9, 2026-12-16).
+    from diffusers import AutoencoderKL
+    pipe.vae = AutoencoderKL.from_pretrained(
+        "madebyollin/sdxl-vae-fp16-fix", torch_dtype=torch.float16)
     # nerijs/pixel-art-xl ships only pixel-art-xl.safetensors (verified
     # via HF API 2026-12-16); the v1.1 filename exists only in mirrors
     # and would 404 here.
@@ -92,6 +97,9 @@ def build_pipe(arm):
     # Full dual-constraint stack is ~13.4G, tight on a 16G T4, so
     # model cpu offload is the safe route.
     pipe.enable_model_cpu_offload()
+    # VAE tiling: full-strip fp32 decode OOM-killed the process on T4
+    # (exit -9 after 28/28 steps, 2026-12-16).
+    pipe.vae.enable_tiling()
     # NOTE: enable_attention_slicing() breaks IP-Adapter attention
     # processors on current diffusers (encoder_hidden_states arrives as
     # a tuple -> AttributeError, observed 2026-12-16). Do not re-add.
@@ -137,12 +145,14 @@ def main():
     os.makedirs(args.out, exist_ok=True)
 
     if args.smoke:
+        import torch
         pipe = build_pipe("B")
         for scale in (0.6, 0.8, 1.0):
             img = gen_strip(pipe, "B", "jump", 0, reference, scale)
             p = os.path.join(args.out, f"smoke-B-jump-cn{scale}.png")
             img.save(p)
-            print("wrote", p)
+            print("wrote", p, flush=True)
+            torch.cuda.empty_cache()
         return
 
     for arm in ("A", "B", "C"):
