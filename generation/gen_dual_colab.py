@@ -22,15 +22,14 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "data"))
 import pose_skeletons as ps  # noqa: E402
 
+# CLIP truncates at 77 tokens: keep the whole prompt under that, action
+# first so the motion description can never be cut off (observed
+# truncation 2026-12-16 with the long character description first).
 PREFIX = (
     "16-bit pixel art sprite sheet, side view facing right, "
-    "character about 40px tall per 64px frame, feet on the same baseline "
-    "in every frame, hard edges, no blur, no gradient, pure white background. "
-    "Character: short brown hair, bright blue jacket, dark blue pants, "
-    "red scarf wrapped around the neck with the end hanging down the front "
-    "of the chest to the waist, never flying sideways, dark gray shoes, "
-    "dark outline. Strictly identical proportions, colors and silhouette "
-    "in every frame."
+    "brown hair, blue jacket, dark blue pants, red scarf hanging down "
+    "the chest, dark shoes, hard edges, white background, "
+    "identical character in every frame."
 )
 ACTIONS = {
     "walk": ("8-frame walk cycle loop: legs alternate stepping forward, "
@@ -93,14 +92,16 @@ def build_pipe(arm):
     # Full dual-constraint stack is ~13.4G, tight on a 16G T4, so
     # model cpu offload is the safe route.
     pipe.enable_model_cpu_offload()
-    pipe.enable_attention_slicing()
+    # NOTE: enable_attention_slicing() breaks IP-Adapter attention
+    # processors on current diffusers (encoder_hidden_states arrives as
+    # a tuple -> AttributeError, observed 2026-12-16). Do not re-add.
     return pipe
 
 
 def gen_strip(pipe, arm, action, seed, reference, cn_scale):
     import torch
     sentence, n = ACTIONS[action]
-    prompt = (f"{PREFIX} {sentence} sprite sheet, {n} frames in a "
+    prompt = (f"{sentence} {PREFIX} {n} frames in a "
               f"horizontal strip, equal-width cells.")
     frames = ps.ACTIONS[action]()
     skeleton = ps.render_strip(frames)
@@ -114,7 +115,11 @@ def gen_strip(pipe, arm, action, seed, reference, cn_scale):
         kwargs["image"] = skeleton
         kwargs["controlnet_conditioning_scale"] = cn_scale
     if arm in ("A", "B"):
-        kwargs["ip_adapter_image"] = reference
+        # Precompute embeds: passing ip_adapter_image=PIL hits a tuple
+        # bug in current diffusers' IP-Adapter processors.
+        embeds = pipe.prepare_ip_adapter_image_embeds(
+            [reference], None, "cuda", 1, True)
+        kwargs["ip_adapter_image_embeds"] = embeds
     return pipe(**kwargs).images[0]
 
 
