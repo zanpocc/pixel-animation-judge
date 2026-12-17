@@ -50,7 +50,10 @@ def calibrated_total(raw: float, ckpt: dict, calib=None) -> float:
     if calib is None:
         return float(to_score(torch.tensor([raw]))[0])
     g, b = calib["good_raw"], calib["bad_raw"]
-    mid, scale = (g + b) / 2, max((g - b) / 4.4, 1e-6)
+    # 第八轮：尺度放宽 1.5 倍。第七轮语料条原始分 12-14 远超训练
+    # 好样本均值，sigmoid 全压到 99-100，阈值判断失效（排序仍在
+    # 原始分里）。放宽后好样本约 82、坏样本约 18。
+    mid, scale = (g + b) / 2, max((g - b) / 2.9, 1e-6)
     return float(torch.sigmoid(torch.tensor((raw - mid) / scale))) * 100
 
 

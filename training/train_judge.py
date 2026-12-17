@@ -120,14 +120,48 @@ def scale_augment(frames: torch.Tensor, scale: float) -> torch.Tensor:
     return out
 
 
+def bg_augment(frames: torch.Tensor, rng) -> torch.Tensor:
+    """背景增广：把黑色背景像素换成随机背景（整段同一背景）。
+
+    第八轮：语料条的背景剥离不干净（B-walk-s2 的平台/百叶/
+    白板残留），判官把背景残留当内容惩罚，留出条被误杀。
+    训练时随机换背景（纯色/横带/矩形块）教判官背景不变性。
+    只动黑色像素（角色像素 alpha 归零约定），破坏的相对
+    差异不受影响。
+    """
+    if rng.random() > 0.6:
+        return frames
+    t, c, h, w = frames.shape
+    style = rng.randrange(3)
+    bg = torch.zeros(1, 3, h, w)
+    if style == 0:
+        bg[:] = torch.tensor([rng.random(), rng.random(), rng.random()]).view(1, 3, 1, 1)
+    elif style == 1:
+        for y in range(h):
+            band = (y // max(h // rng.choice([2, 3, 4]), 1)) % 2
+            bg[:, :, y, :] = 0.25 + 0.5 * band
+        tint = torch.tensor([rng.random(), rng.random(), rng.random()]).view(1, 3, 1, 1)
+        bg = bg * tint * 2
+    else:
+        bg[:] = torch.tensor([rng.random(), rng.random(), rng.random()]).view(1, 3, 1, 1)
+        for _ in range(rng.randrange(1, 4)):
+            x0, y0 = rng.randrange(w), rng.randrange(h)
+            x1, y1 = min(w, x0 + rng.randrange(8, 60)), min(h, y0 + rng.randrange(8, 60))
+            bg[:, :, y0:y1, x0:x1] = torch.tensor(
+                [rng.random(), rng.random(), rng.random()]).view(1, 3, 1, 1)
+    mask = (frames.abs().sum(dim=1, keepdim=True) > 0.01).float()
+    return frames * mask + bg.expand_as(frames) * (1 - mask)
+
+
 def collate_train(batch):
-    """训练用 collate：每对随机尺度增广（好坏同尺度）；评估不用。"""
+    """训练用 collate：每对随机尺度增广（好坏同尺度）+ 背景增广；评估不用。"""
     import random
-    rng = random.Random()
+    rng = random
     aug = []
     for g, b, corr, spec in batch:
         s = rng.uniform(0.75, 1.0)
-        aug.append((scale_augment(g, s), scale_augment(b, s), corr, spec))
+        aug.append((bg_augment(scale_augment(g, s), rng),
+                    bg_augment(scale_augment(b, s), rng), corr, spec))
     return collate(aug)
 
 
@@ -182,7 +216,12 @@ def main():
     args = ap.parse_args()
 
     if args.seed:
+        # 第八轮：全固定种子（第七轮同种子两次结果差异大，
+        # DataLoader 打乱与 collate 随机源未固定）。
+        import random as _random
+        _random.seed(args.seed)
         torch.manual_seed(args.seed)
+        torch.cuda.manual_seed_all(args.seed)
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     vocab = build_vocab()
@@ -190,7 +229,9 @@ def main():
     if len(ds) == 0:
         raise SystemExit(f"{args.data_dir} 里没有成对数据，先用 data/m2-dataset.py 生成。")
     print(f"成对样本：{len(ds)} 组，设备：{device}")
-    dl = DataLoader(ds, batch_size=args.batch_size, shuffle=True, collate_fn=collate_train)
+    gen = torch.Generator().manual_seed(args.seed) if args.seed else None
+    dl = DataLoader(ds, batch_size=args.batch_size, shuffle=True,
+                    collate_fn=collate_train, generator=gen)
     # 评估用不打乱的 loader：输出顺序与 ds.pair_meta 对齐，
     # 自查才能把每对的对错归到具体动作和组上。
     eval_dl = DataLoader(ds, batch_size=args.batch_size, shuffle=False, collate_fn=collate)

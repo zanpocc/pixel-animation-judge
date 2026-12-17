@@ -35,7 +35,7 @@ LABELS = {
     "A-jump-s1": (0, "readability"), "A-jump-s0": (-1, "readability"),
     "A-jump-s2": (-2, "readability"), "A-jump-s3": (-3, "readability"),
 }
-HELD_OUT = {"C-jump-s0", "A-walk-s3", "A-jump-s2"}
+HELD_OUT = {"C-jump-s2", "A-walk-s3", "A-jump-s2"}  # 第八轮轮换：C-jump-s0 入训（第七轮误评满分），C-jump-s2 改留出
 DIM_TO_CORRUPTION = {
     "consistency": "scale_jitter",
     "physics": "arc_break",

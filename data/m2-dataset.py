@@ -325,6 +325,27 @@ def corrupt_frame_swap(frames: list[Image.Image]) -> list[Image.Image]:
     return out
 
 
+def corrupt_identity_flicker(frames: list[Image.Image]) -> list[Image.Image]:
+    """坏样本 14：隔帧身份闪烁（偶数帧角色配色偏移）。
+
+    C-jump-s0 的真实失败：弧线真实存在，但中间帧视角/身份
+    破裂；判官只看弧线给了满分。palette_shift 是整段统一
+    变色（风格问题），这里隔帧变色模拟"身份逐帧闪烁"，
+    打击一致性。
+    """
+    out = []
+    for i, f in enumerate(frames):
+        if i % 2 == 1:
+            a = np.array(f.convert("RGBA")).astype(int)
+            m = a[:, :, 3] > 0
+            a[m, 0] = np.clip(a[m, 0] * 0.75 + 40, 0, 255)
+            a[m, 2] = np.clip(a[m, 2] * 1.2, 0, 255)
+            out.append(Image.fromarray(a.astype(np.uint8)))
+        else:
+            out.append(f.copy())
+    return out
+
+
 CORRUPTIONS = {
     "scale_jitter": corrupt_scale_jitter,
     "palette_shift": corrupt_palette_shift,
@@ -339,6 +360,7 @@ CORRUPTIONS = {
     "loop_stutter": corrupt_loop_stutter,
     "proportion_drift": corrupt_proportion_drift,
     "frame_swap": corrupt_frame_swap,
+    "identity_flicker": corrupt_identity_flicker,
 }
 
 
