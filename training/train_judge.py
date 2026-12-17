@@ -329,6 +329,18 @@ def main():
             if acc > best_acc:
                 best_acc, best_ep = acc, ep + 1
                 best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+                # 第八轮：每刷新最佳就落盘部分检查点。Colab 会话
+                # 中途被回收时，外部 watcher 能捞回最佳权重续跑
+                # 打分，不必整轮重训。calib 在收尾时才算，部分
+                # 检查点不带 calib（打分侧可后补）。
+                try:
+                    Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+                    torch.save({"state": best_state, "dims": DIMS,
+                                "specs": ACTION_SPECS, "vocab": vocab,
+                                "best_acc": best_acc, "best_ep": best_ep},
+                               Path(args.out).with_name("judge_partial.pt"))
+                except Exception as e:
+                    print(f"部分检查点保存失败（忽略）: {e}")
             print(f"epoch {ep + 1}/{args.epochs}  loss {tot / n_batches:.3f} "
                   f"(总分 {tot_total / n_batches:.3f} + 分项 {tot_dim / n_batches:.3f} "
                   f"+ 保持 {tot_preserve / n_batches:.3f})  "
