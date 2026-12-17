@@ -69,23 +69,11 @@ def strip_bg(frame: Image.Image) -> Image.Image:
     """
     a = np.array(frame.convert("RGB")).astype(int)
     border = np.concatenate([a[0], a[-1], a[:, 0], a[:, -1]])
-    # 第八轮：边框颜色聚类洪泛。旧版只取边框中位色做距离阈值，
-    # 多色调背景（平台/百叶/白板）与角色连成一片时最大连通域
-    # 把背景一起保留。改为：边框颜色量化聚类，凡与任一簇中心
-    # 接近且与边框连通的像素都算背景，再取最大剩余连通域。
-    q = (border // 32) * 32 + 16
-    centers, counts = np.unique(q, axis=0, return_counts=True)
-    centers = centers[np.argsort(-counts)[:4]]
-    dmin = np.min([np.abs(a - c).sum(axis=2) for c in centers], axis=0)
-    bg_like = dmin <= 60
-    lab, n = ndimage.label(bg_like)
-    if n:
-        border_labels = set(np.unique(np.concatenate(
-            [lab[0], lab[-1], lab[:, 0], lab[:, -1]]))) - {0}
-        bg_mask = np.isin(lab, list(border_labels))
-    else:
-        bg_mask = bg_like
-    m = ~bg_mask
+    # 第八轮试过边框颜色聚类洪泛，会把与背景同色的角色部位
+    # （深蓝裤子）一起吃掉，已回退到边框中位色版本；背景残留
+    # 改由训练期背景增广教不变性。
+    bg = np.median(border, axis=0)
+    m = np.abs(a - bg).sum(axis=2) > 60
     lab, n = ndimage.label(m)
     if n:
         sizes = ndimage.sum(m, lab, range(1, n + 1))
