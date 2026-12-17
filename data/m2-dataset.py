@@ -290,6 +290,41 @@ def corrupt_loop_stutter(frames: list[Image.Image]) -> list[Image.Image]:
     return out
 
 
+def corrupt_proportion_drift(frames: list[Image.Image]) -> list[Image.Image]:
+    """坏样本 12：逐帧垂直拉伸比例漂移（脚底对齐），头身比逐帧变。
+
+    jump-cand3 的真实失败：弧线对、视角对，但身高 96->109 逐帧
+    漂移。scale_jitter 是整体缩放（宽高同变），这里只拉垂直
+    方向且幅度随帧渐变，模拟生图的比例不稳。打击一致性。
+    """
+    out = []
+    n = len(frames)
+    for i, f in enumerate(frames):
+        t = i / max(n - 1, 1)
+        sy = 1.0 + 0.14 * t  # 末帧拉高 14%
+        w, h = f.size
+        stretched = f.resize((w, int(h * sy)), Image.NEAREST)
+        canvas = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        canvas.paste(stretched, (0, h - stretched.size[1]))
+        out.append(canvas)
+    return out
+
+
+def corrupt_frame_swap(frames: list[Image.Image]) -> list[Image.Image]:
+    """坏样本 13：中间一帧替换为本序列的镜像帧（身份突变模拟）。
+
+    C-walk-s1 的真实失败：某一帧头发/服装突变，判官可读性塌陷
+    （31.1）而非一致性。跨组换帧需要外部帧，这里用镜像帧
+    近似"同一角色但朝向/细节突变一帧"。打击可读性。
+    """
+    if len(frames) < 4:
+        return [f.copy() for f in frames]
+    out = [f.copy() for f in frames]
+    mid = len(frames) // 2
+    out[mid] = frames[mid].transpose(Image.FLIP_LEFT_RIGHT)
+    return out
+
+
 CORRUPTIONS = {
     "scale_jitter": corrupt_scale_jitter,
     "palette_shift": corrupt_palette_shift,
@@ -302,6 +337,8 @@ CORRUPTIONS = {
     "arc_break": corrupt_arc_break,
     "arc_jitter": corrupt_arc_jitter,
     "loop_stutter": corrupt_loop_stutter,
+    "proportion_drift": corrupt_proportion_drift,
+    "frame_swap": corrupt_frame_swap,
 }
 
 

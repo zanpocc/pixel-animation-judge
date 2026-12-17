@@ -43,6 +43,12 @@ CORRUPTION_TO_DIM = {
     "segment_repeat": "readability",
     "half_cycle": "readability",
     "static_pose": "readability",
+    # 第七轮（2026-12-17）：proportion_drift 模拟 jump-cand3 的
+    # 头身比逐帧漂移（一致性）；frame_swap 模拟 C-walk-s1 的
+    # 单帧身份突变——第五轮重打分证明它打的是可读性（31.1）
+    # 而非一致性（64.1）。
+    "proportion_drift": "consistency",
+    "frame_swap": "readability",
     "arc_break": "physics",
     # 第五轮（2026-12-17）：arc_break 只有 4 对，物理维度样本
     # 太少；arc_jitter（脚底高度乱跳）覆盖走/跑的基线不稳。
