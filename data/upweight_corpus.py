@@ -23,7 +23,7 @@ def main() -> None:
         total_before += len(pairs)
         extra = []
         for p in pairs:
-            if "b5-" in p["good"] or "b5-" in p["bad"] or "corpus" in p["good"] or "corpus" in p["bad"]:
+            if g.name.startswith("b5-") or p["bad"].startswith("bad-"):
                 extra.extend([dict(p) for _ in range(times - 1)])
         if extra:
             pairs = pairs + extra
