@@ -30,8 +30,12 @@ LABELS = {
     "A-walk-s2": (2, "readability"), "A-walk-s1": (1, "readability"),
     "C-jump-s2": (7, "consistency"), "C-jump-s0": (5, "consistency"),
     "C-jump-s3": (3, "consistency"), "C-jump-s1": (1, "readability"),
+    # A-jump 全部排在 C-jump 之下（jump 动作基本缺失）：
+    # 内部 s1>s0>s2>s3，s2 留出。
+    "A-jump-s1": (0, "readability"), "A-jump-s0": (-1, "readability"),
+    "A-jump-s2": (-2, "readability"), "A-jump-s3": (-3, "readability"),
 }
-HELD_OUT = {"C-jump-s0", "A-walk-s3"}
+HELD_OUT = {"C-jump-s0", "A-walk-s3", "A-jump-s2"}
 DIM_TO_CORRUPTION = {
     "consistency": "scale_jitter",
     "physics": "arc_break",
