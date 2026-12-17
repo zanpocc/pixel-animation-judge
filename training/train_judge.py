@@ -172,7 +172,17 @@ def main():
                     help="保持项权重：未被破坏的分项，坏样本比好样本差时才罚")
     ap.add_argument("--smoke", action="store_true")
     ap.add_argument("--out", default="training/judge_v1.pt")
+    ap.add_argument("--init", default="",
+                    help="热启动权重路径（如上一轮 judge_v1.pt）；从零训练时"
+                         "总分头初值近常数，成对梯度太弱，训练双稳态——"
+                         "第五轮两次塌缩、第六轮一次塌缩都死在这里。"
+                         "增量轮次应从上一轮权重续训。")
+    ap.add_argument("--seed", type=int, default=0,
+                    help="随机种子（0=不固定）；固定后可复现")
     args = ap.parse_args()
+
+    if args.seed:
+        torch.manual_seed(args.seed)
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     vocab = build_vocab()
@@ -185,6 +195,11 @@ def main():
     # 自查才能把每对的对错归到具体动作和组上。
     eval_dl = DataLoader(ds, batch_size=args.batch_size, shuffle=False, collate_fn=collate)
     model = Judge(vocab_size=len(vocab)).to(device)
+    if args.init:
+        ckpt = torch.load(args.init, map_location=device)
+        state = ckpt["state"] if isinstance(ckpt, dict) and "state" in ckpt else ckpt
+        model.load_state_dict(state)
+        print(f"热启动：已加载 {args.init}")
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr)
     # 余弦退火：学习率随 epoch 衰减到 0，减少后期震荡发散。
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=args.epochs)
