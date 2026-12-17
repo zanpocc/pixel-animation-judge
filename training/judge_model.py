@@ -48,6 +48,9 @@ CORRUPTION_TO_DIM = {
     # 单帧身份突变——第五轮重打分证明它打的是可读性（31.1）
     # 而非一致性（64.1）。
     "proportion_drift": "consistency",
+    # 第八轮（2026-12-17）：identity_flicker 模拟 C-jump-s0 的
+    # 隔帧身份闪烁，打击一致性。
+    "identity_flicker": "consistency",
     "frame_swap": "readability",
     "arc_break": "physics",
     # 第五轮（2026-12-17）：arc_break 只有 4 对，物理维度样本
