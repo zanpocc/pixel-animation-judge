@@ -101,6 +101,36 @@ class PairDataset(Dataset):
         return self.pairs[i]
 
 
+def scale_augment(frames: torch.Tensor, scale: float) -> torch.Tensor:
+    """把整段帧等比缩小再贴回 128 画布（底部对齐，保脚底基线）。
+
+    第六轮：gpt 候选的角色在画布里普遍更小，尺度成了域线索；
+    随机 0.75–1.0 缩放抹掉这条线索。好坏样本用同一尺度，
+    与抽帧对齐原则一致（破坏的相对差异不被增广改动）。
+    """
+    if scale >= 0.999:
+        return frames
+    t, c, h, w = frames.shape
+    nh, nw = max(1, int(h * scale)), max(1, int(w * scale))
+    small = torch.nn.functional.interpolate(
+        frames, size=(nh, nw), mode="nearest")
+    out = torch.zeros_like(frames)
+    x0 = (w - nw) // 2
+    out[:, :, h - nh:, x0:x0 + nw] = small
+    return out
+
+
+def collate_train(batch):
+    """训练用 collate：每对随机尺度增广（好坏同尺度）；评估不用。"""
+    import random
+    rng = random.Random()
+    aug = []
+    for g, b, corr, spec in batch:
+        s = rng.uniform(0.75, 1.0)
+        aug.append((scale_augment(g, s), scale_augment(b, s), corr, spec))
+    return collate(aug)
+
+
 def collate(batch):
     t_max = max(max(g.shape[0], b.shape[0]) for g, b, _, _ in batch)
     def pad(frames):
@@ -150,7 +180,7 @@ def main():
     if len(ds) == 0:
         raise SystemExit(f"{args.data_dir} 里没有成对数据，先用 data/m2-dataset.py 生成。")
     print(f"成对样本：{len(ds)} 组，设备：{device}")
-    dl = DataLoader(ds, batch_size=args.batch_size, shuffle=True, collate_fn=collate)
+    dl = DataLoader(ds, batch_size=args.batch_size, shuffle=True, collate_fn=collate_train)
     # 评估用不打乱的 loader：输出顺序与 ds.pair_meta 对齐，
     # 自查才能把每对的对错归到具体动作和组上。
     eval_dl = DataLoader(ds, batch_size=args.batch_size, shuffle=False, collate_fn=collate)
