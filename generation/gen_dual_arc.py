@@ -140,6 +140,7 @@ def decode_latents(pipe, latents):
     try:
         with torch.no_grad():
             lat = latents.detach().to("cuda", dtype=pipe.vae.dtype)
+            lat = lat / pipe.vae.config.scaling_factor
             img = pipe.vae.decode(lat).sample
         img = (img / 2 + 0.5).clamp(0, 1).cpu().permute(0, 2, 3, 1).numpy()[0]
         print("decode: in-process GPU done", flush=True)
