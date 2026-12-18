@@ -124,19 +124,40 @@ Image.fromarray((img * 255).round().astype("uint8")).save(sys.argv[2])
 
 
 def decode_latents(pipe, latents):
-    """Decode in a subprocess: in-process decode (GPU or CPU) OOM-killed
-    the T4 VM repeatedly (exit -9) because diffusion weights stay
-    resident under model offload. A fresh process holds only the VAE."""
+    """Decode latents to an image.
+
+    History: in-process decode OOM-killed under model offload, so
+    batch 5 decoded in a subprocess. Under sequential offload the
+    subprocess route thrashes host RAM instead (parent holds all
+    weights in CPU RAM; the child re-imports torch + VAE and swaps
+    for tens of minutes -- observed 2026-12-18, decode of batch 1
+    never finished). Sequential offload leaves the GPU mostly free
+    after the diffusion steps, so decode in-process on GPU first
+    and keep the subprocess only as a fallback.
+    """
+    import torch
+    from PIL import Image
+    try:
+        with torch.no_grad():
+            lat = latents.detach().to("cuda", dtype=pipe.vae.dtype)
+            img = pipe.vae.decode(lat).sample
+        img = (img / 2 + 0.5).clamp(0, 1).cpu().permute(0, 2, 3, 1).numpy()[0]
+        print("decode: in-process GPU done", flush=True)
+        return Image.fromarray((img * 255).round().astype("uint8")).convert("RGB")
+    except Exception as e:
+        print(f"decode: in-process failed ({e}); subprocess fallback",
+              flush=True)
+        torch.cuda.empty_cache()
     import subprocess
     import sys
     import tempfile
-    import torch
-    from PIL import Image
     with tempfile.TemporaryDirectory() as td:
         lp, pp = f"{td}/lat.pt", f"{td}/out.png"
         torch.save(latents.detach().cpu(), lp)
+        print("decode: subprocess start", flush=True)
         subprocess.run([sys.executable, "-c", DECODE_SNIPPET, lp, pp],
-                       check=True, capture_output=True)
+                       check=True, capture_output=True, timeout=900)
+        print("decode: subprocess done", flush=True)
         return Image.open(pp).convert("RGB")
 
 
