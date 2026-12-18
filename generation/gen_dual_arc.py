@@ -457,8 +457,8 @@ def main():
                 idxs = list(range(n))
                 name = f"{arm}-{action}-s{seed}" + \
                     (f"-{args.tag}" if args.tag else "")
-                for j in range(0, n, 4):
-                    batch = idxs[j:j + 4]
+                for j in range(0, n, 2):
+                    batch = idxs[j:j + 2]
                     frs = gen_frames(pipe, embeds, arm, action, batch,
                                      seed, args.cn_scale,
                                      skeleton=args.skeleton,
