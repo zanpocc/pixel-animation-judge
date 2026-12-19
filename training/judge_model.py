@@ -72,6 +72,11 @@ CORRUPTION_TO_DIM = {
     # 毫无检出（给了高分），补此二型。
     "torso_gap": "consistency",
     "limb_recolor": "consistency",
+    # 2026-12-19 下午试玩反馈：上身比例跳动（跨步帧躯干压短、
+    # 头/围巾下沉）与手/头下方长条（拳头肤色楔形条+围巾尾巴
+    # 长条），均为帧间一致性缺陷。
+    "segment_bob": "consistency",
+    "appendage_streak": "consistency",
 }
 
 

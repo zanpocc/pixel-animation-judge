@@ -25,7 +25,8 @@ from PIL import Image
 
 NEW = ("segment_repeat", "half_cycle", "static_pose", "arc_break",
        "arc_jitter", "loop_stutter", "proportion_drift", "frame_swap",
-       "identity_flicker", "torso_gap", "limb_recolor")
+       "identity_flicker", "torso_gap", "limb_recolor",
+       "segment_bob", "appendage_streak")
 
 
 def load_m2_dataset(script: Path):

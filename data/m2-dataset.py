@@ -493,6 +493,102 @@ def corrupt_limb_recolor(frames: list[Image.Image]) -> list[Image.Image]:
     return out
 
 
+def corrupt_segment_bob(frames: list[Image.Image]) -> list[Image.Image]:
+    """坏样本 20（用户试玩反馈 2026-12-19 下午）：上身比例跳动。
+
+    Game Jam 试玩中行走围巾下反复露出背景，前四次按"像素洞"
+    填补均无效；逐帧量标记点找到根因：跨步帧躯干被压短
+    （31-32px，通过帧 41-43px@128），头与围巾整段下沉约
+    20px，动起来围巾下方反复透底。单帧看不出洞，缺陷只在
+    帧间比例跳动里。此腐蚀把中间帧的上身段（bbox 高 0%-55%，
+    头+围巾+躯干）以胯线为锚纵向压缩到 82%（头顶随之下降、
+    腿部不动），隔帧施加制造 bob 闪烁；归一致性。
+    """
+    if len(frames) < 4:
+        return [f.copy() for f in frames]
+    out = [f.copy() for f in frames]
+    idx = sampled_indices(len(frames))
+    mids = idx[1:-1] if len(idx) > 2 else idx
+    for k, i in enumerate(mids):
+        if k % 2 == 1:
+            continue
+        a = np.array(frames[i].convert("RGBA"))
+        ys, xs = np.where(a[:, :, 3] > 0)
+        if len(ys) == 0:
+            continue
+        top, bot = int(ys.min()), int(ys.max())
+        hip = top + int((bot - top) * 0.55)
+        upper = frames[i].convert("RGBA").crop((0, top, a.shape[1], hip))
+        nh = max(1, int(upper.height * 0.82))
+        squashed = upper.resize((upper.width, nh), Image.NEAREST)
+        canvas = frames[i].convert("RGBA").copy()
+        canvas.paste(Image.new("RGBA", (a.shape[1], hip - top), (0, 0, 0, 0)),
+                     (0, top))
+        canvas.alpha_composite(squashed, (0, hip - nh))
+        out[i] = canvas
+    return out
+
+
+def corrupt_appendage_streak(frames: list[Image.Image]) -> list[Image.Image]:
+    """坏样本 21（用户试玩反馈 2026-12-19 下午）：手/头下方长条。
+
+    用户原话："手部下面还有一个很长的东西，头部下面也是"。
+    定位为两处：拳头下方肤色楔形条（拳头阴影被拉长，
+    前拳肤色高 19px@128，正常 8px）与垂到腰部的围巾尾巴
+    红色长条，动起来与手臂重叠。此腐蚀在中间帧同时模拟
+    两者：把前拳肤色簇的底行向下延伸成渐窄楔形条（长约
+    bbox 高 10%），并把胸口红色像素的最下行向下复制成
+    竖直长条到 bbox 高 62% 处；归一致性。
+    """
+    if len(frames) < 4:
+        return [f.copy() for f in frames]
+    out = [f.copy() for f in frames]
+    idx = sampled_indices(len(frames))
+    mids = idx[1:-1] if len(idx) > 2 else idx
+    skin = np.array([242, 194, 155])
+    red = np.array([228, 87, 46])
+    for i in mids:
+        a = np.array(frames[i].convert("RGBA")).astype(int)
+        op = a[:, :, 3] > 0
+        ys, xs = np.where(op)
+        if len(ys) == 0:
+            continue
+        top, bot, left, right = ys.min(), ys.max(), xs.min(), xs.max()
+        h = bot - top
+        is_skin = op & (np.abs(a[:, :, :3] - skin).sum(axis=2) < 150)
+        is_red = op & (np.abs(a[:, :, :3] - red).sum(axis=2) < 140)
+        # 拳头楔形条：取 bbox 右半、35% 高以下肤色簇的底行
+        # （前拳在躯干中部，y 约 40%-50% 高），逐列向下延伸，
+        # 宽度逐行收窄。
+        fy, fx = np.where(is_skin & (np.arange(a.shape[0])[:, None] >= top + int(h * 0.35))
+                          & (np.arange(a.shape[1])[None, :] >= left + int((right - left) * 0.5)))
+        if len(fy):
+            yb = int(fy.max())
+            cols = sorted(set(int(x) for y, x in zip(fy, fx) if y == yb))
+            ext = max(2, int(h * 0.10))
+            for d in range(1, ext + 1):
+                yy = yb + d
+                if yy >= a.shape[0]:
+                    break
+                shrink = int(len(cols) * d / (ext + 1) * 0.6)
+                for x in cols[shrink:len(cols) - shrink or None]:
+                    a[yy, x] = a[yb, x]
+        # 围巾尾巴长条：取红色像素最下 4 行的列跨度向下复制
+        # 到 62% 高（真实尾巴宽约 6px@128，只用最下行会太细）。
+        ry, rx = np.where(is_red)
+        if len(ry):
+            yb = int(ry.max())
+            target = top + int(h * 0.62)
+            tail_cols = [int(x) for y, x in zip(ry, rx) if y >= yb - 3]
+            c0, c1 = min(tail_cols), max(tail_cols)
+            src_y = yb - 1
+            for yy in range(yb + 1, min(target, a.shape[0])):
+                for x in range(c0, c1 + 1):
+                    a[yy, x] = a[src_y, x] if a[src_y, x, 3] > 0 else a[yb, c0]
+        out[i] = Image.fromarray(a.astype(np.uint8))
+    return out
+
+
 CORRUPTIONS = {
     "scale_jitter": corrupt_scale_jitter,
     "palette_shift": corrupt_palette_shift,
@@ -516,6 +612,9 @@ CORRUPTIONS = {
     # 用户试玩反馈（2026-12-19）：躯干透明长条、肢体异色条纹。
     "torso_gap": corrupt_torso_gap,
     "limb_recolor": corrupt_limb_recolor,
+    # 用户试玩反馈（2026-12-19 下午）：上身比例跳动、手/头下方长条。
+    "segment_bob": corrupt_segment_bob,
+    "appendage_streak": corrupt_appendage_streak,
 }
 
 
