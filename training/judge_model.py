@@ -67,6 +67,11 @@ CORRUPTION_TO_DIM = {
     "arc_grade": "physics",
     "frame_grade": "readability",
     "identity_grade": "consistency",
+    # 用户试玩反馈（2026-12-19）：躯干透底缝与肢体串色，
+    # 都是局部一致性破坏，判官此前对 walk-cand3 的透底缝
+    # 毫无检出（给了高分），补此二型。
+    "torso_gap": "consistency",
+    "limb_recolor": "consistency",
 }
 
 

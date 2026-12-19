@@ -430,6 +430,69 @@ def corrupt_identity_grade(frames: list[Image.Image]) -> list[Image.Image]:
     return out
 
 
+def corrupt_torso_gap(frames: list[Image.Image]) -> list[Image.Image]:
+    """坏样本 18（用户试玩反馈 2026-12-19）：躯干透明长条。
+
+    Game Jam 试玩中用户指出行走跨步帧"蓝色的衣服中间有个透明
+    的长条"：后摆手臂与躯干之间留出一条透底缝。判官在
+    walk-cand3 上给了高分却没检出这类缺陷——训练腐蚀里没有
+    "局部透明缺口"这一型。此腐蚀在中间帧躯干区（高 30%-62%）
+    切一条 4px 宽的垂直透明带，模拟透底缝；归一致性。
+    """
+    if len(frames) < 4:
+        return [f.copy() for f in frames]
+    out = [f.copy() for f in frames]
+    idx = sampled_indices(len(frames))
+    mids = idx[1:-1] if len(idx) > 2 else idx
+    for i in mids:
+        a = np.array(frames[i].convert("RGBA"))
+        ys, xs = np.where(a[:, :, 3] > 0)
+        if len(ys) == 0:
+            continue
+        top, bot, left, right = ys.min(), ys.max(), xs.min(), xs.max()
+        r0 = top + int((bot - top) * 0.30)
+        r1 = top + int((bot - top) * 0.62)
+        cx = left + int((right - left) * 0.38)
+        a[r0:r1, cx:cx + 4, :] = 0
+        out[i] = Image.fromarray(a)
+    return out
+
+
+def corrupt_limb_recolor(frames: list[Image.Image]) -> list[Image.Image]:
+    """坏样本 19（用户试玩反馈 2026-12-19）：肢体异色条纹。
+
+    Game Jam 试玩中用户指出跳跃举手帧"手上有棕色的条纹"：
+    袖子被染成发色。成因是生成/后处理把肢体像素归错了
+    颜色族。此腐蚀把 bbox 两侧 25% 列、高 15%-55% 区域内
+    的蓝色像素（B>R）改染为发色棕，模拟肢体串色；归一致性。
+    """
+    if len(frames) < 4:
+        return [f.copy() for f in frames]
+    out = [f.copy() for f in frames]
+    idx = sampled_indices(len(frames))
+    mids = idx[1:-1] if len(idx) > 2 else idx
+    hair = np.array([95, 34, 24])
+    for i in mids:
+        a = np.array(frames[i].convert("RGBA")).astype(int)
+        ys, xs = np.where(a[:, :, 3] > 0)
+        if len(ys) == 0:
+            continue
+        top, bot, left, right = ys.min(), ys.max(), xs.min(), xs.max()
+        r0 = top + int((bot - top) * 0.15)
+        r1 = top + int((bot - top) * 0.55)
+        w = right - left
+        side = np.zeros(a.shape[:2], bool)
+        side[r0:r1, left:left + int(w * 0.25)] = True
+        side[r0:r1, right - int(w * 0.25):right] = True
+        m = side & (a[:, :, 3] > 0) & (a[:, :, 2] > a[:, :, 0])
+        lum = (0.299 * a[:, :, 0] + 0.587 * a[:, :, 1] + 0.114 * a[:, :, 2])
+        ratio = np.clip((lum + 8) / 60.0, 0.5, 1.6)
+        for c in range(3):
+            a[:, :, c] = np.where(m, np.clip(hair[c] * ratio, 0, 255), a[:, :, c])
+        out[i] = Image.fromarray(a.astype(np.uint8))
+    return out
+
+
 CORRUPTIONS = {
     "scale_jitter": corrupt_scale_jitter,
     "palette_shift": corrupt_palette_shift,
@@ -450,6 +513,9 @@ CORRUPTIONS = {
     "arc_grade": corrupt_arc_grade,
     "frame_grade": corrupt_frame_grade,
     "identity_grade": corrupt_identity_grade,
+    # 用户试玩反馈（2026-12-19）：躯干透明长条、肢体异色条纹。
+    "torso_gap": corrupt_torso_gap,
+    "limb_recolor": corrupt_limb_recolor,
 }
 
 
