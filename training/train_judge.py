@@ -88,9 +88,19 @@ class PairDataset(Dataset):
                       f"先在 judge_model.py 的 ACTION_SPECS 里加一句。")
                 continue
             spec_ids = tokenize_spec(ACTION_SPECS[action], vocab)
-            good = load_frames(group / "frames", max_frames)
+            # 第十一轮：分级配对链的“好”方可以是分级破坏目录
+            # （如 arc_grade > arc_break），pairs.json 的 good 字段
+            # 必须生效。此前这里写死 frames，分级链会被读成
+            # good>arc_break 的重复对。按路径缓存帧张量，避免
+            # 同一目录被多对重复加载。
+            cache = {}
+            def load_cached(rel):
+                if rel not in cache:
+                    cache[rel] = load_frames(group / rel, max_frames)
+                return cache[rel]
             for pair in json.loads(pj.read_text(encoding="utf-8")):
-                bad = load_frames(group / pair["bad"], max_frames)
+                good = load_cached(pair.get("good", "frames"))
+                bad = load_cached(pair["bad"])
                 self.pairs.append((good, bad, pair["corruption"], spec_ids))
                 self.pair_meta.append((group.name, action, pair["corruption"]))
 
@@ -120,37 +130,80 @@ def scale_augment(frames: torch.Tensor, scale: float) -> torch.Tensor:
     return out
 
 
+def _rand_bg(h: int, w: int, rng) -> torch.Tensor:
+    """一张随机背景 (3, h, w)：纯色/横带/矩形块/圆盘/棋盘格。"""
+    style = rng.randrange(5)
+    bg = torch.zeros(3, h, w)
+    c1 = torch.tensor([rng.random(), rng.random(), rng.random()]).view(3, 1, 1)
+    if style == 0:
+        bg[:] = c1
+    elif style == 1:
+        nb = rng.choice([2, 3, 4, 6])
+        for y in range(h):
+            band = (y // max(h // nb, 1)) % 2
+            bg[:, y, :] = 0.25 + 0.5 * band
+        bg = bg * c1 * 2
+    elif style == 2:
+        bg[:] = c1
+        for _ in range(rng.randrange(1, 4)):
+            x0, y0 = rng.randrange(w), rng.randrange(h)
+            x1, y1 = min(w, x0 + rng.randrange(8, 60)), min(h, y0 + rng.randrange(8, 60))
+            bg[:, y0:y1, x0:x1] = torch.tensor(
+                [rng.random(), rng.random(), rng.random()]).view(3, 1, 1)
+    elif style == 3:
+        # 圆盘/椭圆：弧线条里最常见的残留背景形态（角色身后的
+        # 圆形框），纯色或横带两种。圆心在画面中部附近、半径
+        # 覆盖角色量级，模拟“角色站在圆盘前”。
+        bg[:] = c1
+        cx, cy = w * rng.uniform(0.35, 0.65), h * rng.uniform(0.35, 0.6)
+        rx, ry = w * rng.uniform(0.3, 0.5), h * rng.uniform(0.3, 0.5)
+        yy, xx = torch.meshgrid(torch.arange(h, dtype=torch.float32),
+                                torch.arange(w, dtype=torch.float32), indexing="ij")
+        disc = ((xx - cx) / rx) ** 2 + ((yy - cy) / ry) ** 2 <= 1.0
+        c2 = torch.tensor([rng.random(), rng.random(), rng.random()]).view(3, 1, 1)
+        if rng.random() < 0.5:
+            bg[:, disc] = c2.expand(3, h, w)[:, disc]
+        else:
+            nb = rng.choice([3, 4, 5])
+            band = ((yy / max(h / nb, 1)).long() % 2).float()
+            disc_bg = c2 * (0.4 + 0.6 * band.unsqueeze(0))
+            bg[:, disc] = disc_bg[:, disc]
+    else:
+        # 棋盘格：高频纹理，教判官忽略背景高频成分。
+        cell = rng.choice([8, 16, 32])
+        yy, xx = torch.meshgrid(torch.arange(h), torch.arange(w), indexing="ij")
+        chk = (((xx // cell) + (yy // cell)) % 2).float().unsqueeze(0)
+        c2 = torch.tensor([rng.random(), rng.random(), rng.random()]).view(3, 1, 1)
+        bg = c1 * chk + c2 * (1 - chk)
+    return bg
+
+
 def bg_augment(frames: torch.Tensor, rng) -> torch.Tensor:
-    """背景增广：把黑色背景像素换成随机背景（整段同一背景）。
+    """背景增广：把黑色背景像素换成随机背景。
 
     第八轮：语料条的背景剥离不干净（B-walk-s2 的平台/百叶/
     白板残留），判官把背景残留当内容惩罚，留出条被误杀。
-    训练时随机换背景（纯色/横带/矩形块）教判官背景不变性。
-    只动黑色像素（角色像素 alpha 归零约定），破坏的相对
-    差异不受影响。
+    训练时随机换背景教判官背景不变性。只动黑色像素（角色
+    像素 alpha 归零约定），破坏的相对差异不受影响。
+
+    第十一轮（2026-12-19）：弧线先导批暴露两个缺口——
+    (1) 旧增广整段同一背景，但生成条的背景逐帧变化
+    （G3-s0 六帧里圆盘、草地、百叶窗各出现一次），判官从没
+    学过“背景可以逐帧变”；(2) 样式里没有圆盘/棋盘格，
+    G3-s0 f2 的条纹圆盘让可读性单帧塌陷（14.0，去该帧后
+    92.7）。现在一半概率整段同一背景、一半逐帧独立背景，
+    样式扩到纯色/横带/矩形块/圆盘（纯色或横带）/棋盘格。
+    好坏样本仍各自独立抽背景（背景与标签不相关，教不变性）。
     """
     if rng.random() > 0.6:
         return frames
     t, c, h, w = frames.shape
-    style = rng.randrange(3)
-    bg = torch.zeros(1, 3, h, w)
-    if style == 0:
-        bg[:] = torch.tensor([rng.random(), rng.random(), rng.random()]).view(1, 3, 1, 1)
-    elif style == 1:
-        for y in range(h):
-            band = (y // max(h // rng.choice([2, 3, 4]), 1)) % 2
-            bg[:, :, y, :] = 0.25 + 0.5 * band
-        tint = torch.tensor([rng.random(), rng.random(), rng.random()]).view(1, 3, 1, 1)
-        bg = bg * tint * 2
-    else:
-        bg[:] = torch.tensor([rng.random(), rng.random(), rng.random()]).view(1, 3, 1, 1)
-        for _ in range(rng.randrange(1, 4)):
-            x0, y0 = rng.randrange(w), rng.randrange(h)
-            x1, y1 = min(w, x0 + rng.randrange(8, 60)), min(h, y0 + rng.randrange(8, 60))
-            bg[:, :, y0:y1, x0:x1] = torch.tensor(
-                [rng.random(), rng.random(), rng.random()]).view(1, 3, 1, 1)
     mask = (frames.abs().sum(dim=1, keepdim=True) > 0.01).float()
-    return frames * mask + bg.expand_as(frames) * (1 - mask)
+    if rng.random() < 0.5:
+        bg = _rand_bg(h, w, rng).unsqueeze(0).expand_as(frames)
+    else:
+        bg = torch.stack([_rand_bg(h, w, rng) for _ in range(t)])
+    return frames * mask + bg * (1 - mask)
 
 
 def collate_train(batch):

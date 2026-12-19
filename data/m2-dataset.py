@@ -347,6 +347,89 @@ def corrupt_identity_flicker(frames: list[Image.Image]) -> list[Image.Image]:
     return out
 
 
+def corrupt_arc_grade(frames: list[Image.Image]) -> list[Image.Image]:
+    """坏样本 15（第十一轮，分级弧线）：腾空高度减半。
+
+    弧线先导批（2026-12-19）实测：第九轮判官物理头能认出弧线
+    强弱（与盲标抬升量秩相关 +0.56），但总分与抬升量反相关
+    （-0.61）、与可读性几乎同序（0.976）——总分不奖励弧线
+    高度。原因是训练里弧线信号只有二值版（arc_break：有弧线
+    vs 贴地），且语料成对序由身份/视角主导，总分从没被要求
+    在“同一条、只差抬升量”上排序。arc_grade 把每帧脚底向
+    基线压一半：同一条序列只改抬升量，配对 good>arc_grade
+    与 arc_grade>arc_break 两级，教总分按弧线程度打分。
+    脚底高度差 <8px 时原样返回，交给守卫跳过（与 arc_break
+    同门槛；减半后差异须仍能被抽帧看见，守卫兜底）。
+    """
+    bottoms = []
+    for f in frames:
+        bbox = f.getchannel("A").getbbox()
+        bottoms.append(bbox[3] if bbox else f.size[1])
+    if not bottoms or max(bottoms) - min(bottoms) < 8:
+        return [f.copy() for f in frames]
+    base = max(bottoms)
+    out = []
+    for f, b in zip(frames, bottoms):
+        dy = round((base - b) * 0.5)
+        shifted = Image.new("RGBA", f.size, (0, 0, 0, 0))
+        shifted.paste(f, (0, dy))
+        out.append(shifted)
+    return out
+
+
+def corrupt_frame_grade(frames: list[Image.Image]) -> list[Image.Image]:
+    """坏样本 16（第十一轮，分级单帧·姿态）：中间帧轻微压扁 8%。
+
+    G3-s0 的总分垫底是单帧事件：f2 条纹圆盘背景+手遮脸姿态
+    让可读性从 92.7 塌到 14.0（去 f2 消融）。判官对单帧异常
+    没有“程度”概念——训练里单帧破坏只有 frame_swap（整帧
+    镜像，极端版），学到的是“一帧不对=整段灾难”。frame_grade
+    只把中间帧垂直压扁 8%（脚底对齐）：姿态轻微不对的一帧。
+    配对 good>frame_grade 与 frame_grade>frame_swap，教判官
+    单帧缺陷按程度扣分，而不是一帧定生死。只动一帧，落点取
+    抽样下标的中间值（sampled_indices 的中位）：长序列任意
+    中间帧可能被 linspace 抽样漏掉（如 101 帧时下标 50 不在
+    抽样集里），落点钉在抽样集上保证破坏抽帧后仍可见，
+    identical_after_sampling 守卫再兜底复核。
+    """
+    if len(frames) < 4:
+        return [f.copy() for f in frames]
+    out = [f.copy() for f in frames]
+    idx = sampled_indices(len(frames))
+    mid = idx[len(idx) // 2]
+    f = frames[mid]
+    w, h = f.size
+    squashed = f.resize((w, max(1, int(h * 0.92))), Image.NEAREST)
+    canvas = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    canvas.paste(squashed, (0, h - squashed.size[1]))
+    out[mid] = canvas
+    return out
+
+
+def corrupt_identity_grade(frames: list[Image.Image]) -> list[Image.Image]:
+    """坏样本 17（第十一轮，分级单帧·身份）：中间帧轻微配色偏移。
+
+    G4 身份崩坏（蓝围巾、白脸、灰夹克）只换来一致性 66.1/41.1，
+    一致性头对身份程度不敏感：训练里身份破坏是整段版
+    （palette_shift 全帧换色、identity_flicker 隔帧强偏移），
+    没有“一帧轻微变色”的中间档。identity_grade 只对中间帧
+    角色像素做小幅通道偏移（R*0.85、B*1.1），模拟生图最常见
+    的单帧服装色漂移。配对 good>identity_grade 与
+    identity_grade>identity_flicker，教一致性按漂移程度打分。
+    """
+    if len(frames) < 4:
+        return [f.copy() for f in frames]
+    out = [f.copy() for f in frames]
+    idx = sampled_indices(len(frames))
+    mid = idx[len(idx) // 2]
+    a = np.array(frames[mid].convert("RGBA")).astype(int)
+    m = a[:, :, 3] > 0
+    a[m, 0] = np.clip(a[m, 0] * 0.85, 0, 255)
+    a[m, 2] = np.clip(a[m, 2] * 1.1, 0, 255)
+    out[mid] = Image.fromarray(a.astype(np.uint8))
+    return out
+
+
 CORRUPTIONS = {
     "scale_jitter": corrupt_scale_jitter,
     "palette_shift": corrupt_palette_shift,
@@ -362,6 +445,11 @@ CORRUPTIONS = {
     "proportion_drift": corrupt_proportion_drift,
     "frame_swap": corrupt_frame_swap,
     "identity_flicker": corrupt_identity_flicker,
+    # 第十一轮（2026-12-19）：分级严重度三件套，配对链由
+    # data/add_graded_pairs.py 生成（good>分级>极端版）。
+    "arc_grade": corrupt_arc_grade,
+    "frame_grade": corrupt_frame_grade,
+    "identity_grade": corrupt_identity_grade,
 }
 
 

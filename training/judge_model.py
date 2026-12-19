@@ -58,6 +58,15 @@ CORRUPTION_TO_DIM = {
     # loop_stutter 是比 loop_break 更细的循环相位错位。
     "arc_jitter": "physics",
     "loop_stutter": "loop",
+    # 第十一轮（2026-12-19）：分级严重度。弧线先导批实测总分
+    # 与抬升量反相关（-0.61）、与可读性同序（0.976），且
+    # G3-s0 被单帧背景纹理一帧定生死——二值破坏教不出程度。
+    # arc_grade（抬升减半）打物理，frame_grade（单帧轻压扁）
+    # 打可读性，identity_grade（单帧轻配色偏移）打一致性；
+    # 配对链 good>分级>极端版由 add_graded_pairs.py 生成。
+    "arc_grade": "physics",
+    "frame_grade": "readability",
+    "identity_grade": "consistency",
 }
 
 

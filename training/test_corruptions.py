@@ -116,7 +116,37 @@ def main() -> None:
     colors = [f.getpixel((0, 0)) for f in out]
     assert colors == [(0, 0, 255, 255)] * 4 + [(255, 0, 0, 255)] * 3 + [(0, 255, 0, 255)] * 2, colors
 
-    print("OK：破坏函数抽帧后仍有效，foot_slide 不出画布，守卫与段序轮换正确")
+    # 分级严重度（2026-12-19 第十一轮）：arc_grade 抬升减半、
+    # frame_grade / identity_grade 只动抽样命中的一帧
+    graded = m2.CORRUPTIONS["arc_grade"](jumpy)
+    g_bottoms = [f.getchannel("A").getbbox()[3] for f in graded]
+    g_lift = max(g_bottoms) - min(g_bottoms)
+    assert 8 <= g_lift <= 16, f"arc_grade 抬升应减半（25->约12），实测 {g_lift}"
+    assert not m2.identical_after_sampling(jumpy, graded)
+    assert not m2.identical_after_sampling(graded, flat), \
+        "分级链第二级 arc_grade>arc_break 抽帧后不能相同"
+    assert m2.identical_after_sampling(
+        grounded, m2.CORRUPTIONS["arc_grade"](grounded)), \
+        "arc_grade 对贴地序列应原样返回"
+    for n in (6, 9, 34, 101):
+        frames = synth_frames(n)
+        idx = m2.sampled_indices(n)
+        mid = idx[len(idx) // 2]
+        for name in ("frame_grade", "identity_grade"):
+            bad = m2.CORRUPTIONS[name](frames)
+            changed = [i for i in range(n) if bad[i].tobytes() != frames[i].tobytes()]
+            assert changed == [mid], f"n={n} {name} 应只动抽样中间帧 {mid}，实测 {changed}"
+            assert not m2.identical_after_sampling(frames, bad), \
+                f"n={n} {name} 抽帧后与好样本相同"
+        # 链第二级：分级版与极端版抽帧后也不能相同
+        fg = m2.CORRUPTIONS["frame_grade"](frames)
+        fs = m2.CORRUPTIONS["frame_swap"](frames)
+        assert not m2.identical_after_sampling(fg, fs), f"n={n} frame_grade 与 frame_swap 相同"
+        ig = m2.CORRUPTIONS["identity_grade"](frames)
+        idf = m2.CORRUPTIONS["identity_flicker"](frames)
+        assert not m2.identical_after_sampling(ig, idf), f"n={n} identity_grade 与 identity_flicker 相同"
+
+    print("OK：破坏函数抽帧后仍有效，foot_slide 不出画布，守卫与段序轮换正确，分级链三档可分")
 
 
 if __name__ == "__main__":
