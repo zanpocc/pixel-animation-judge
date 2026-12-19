@@ -24,9 +24,12 @@
    frames > arc_grade（抬升减半，仅 jump/run） > arc_break；
    frames > frame_grade（单帧轻压扁 8%） > frame_swap；
    frames > identity_grade（单帧轻配色偏移） > identity_flicker。
-   新增 425 对，总计 2192 对（101 组）。审计：抽帧后相同
-   对 0/2192，arc_grade 抬升比实测 0.47-0.53，映射完整，
-   jump-cand3 零泄漏（round11/audit_r11.py）。
+   新增 425 对。另并入用户试玩反馈的两种局部一致性破坏
+   （提交 724c566）：torso_gap（躯干透底缝，97 对）、
+   limb_recolor（肢体串色，84 对）——判官此前对 walk-cand3
+   的透底缝毫无检出。总计 2373 对（101 组）。审计：抽帧后
+   相同对 0/2373，arc_grade 抬升比实测 0.47-0.53，映射
+   完整，jump-cand3 零泄漏（round11/audit_r11.py）。
 2. PairDataset 改为按 pairs.json 的 good 字段加载（此前写死
    frames，分级链第二级会被读成重复对）；回归测试
    training/test_graded_pairs.py。
@@ -38,8 +41,8 @@
 会话于 2026-12-18 夜丢失（捞回的 partial-b 仅 smoke 的
 epoch 1），须先以 run_r10_finish.sh 从阶段 A 检查点
 （epoch 40，准确率 0.91）重跑阶段 B 并完成第十轮验收，
-再启动第十一轮。与第十轮的变量：训练对 1767 -> 2192
-（分级链）+ 背景增广 v2，两者同治弧线失败模式。
+再启动第十一轮。与第十轮的变量：训练对 1767 -> 2373
+（分级链 + 两种试玩反馈破坏）+ 背景增广 v2。
 
 验收（原始分口径；弧线集 26 对决定性成对，并列对剔除，
 与第九轮基线同口径）：
@@ -54,8 +57,10 @@ epoch 1），须先以 run_r10_finish.sh 从阶段 A 检查点
    原始分均低于 G3 两条。
 6. 防退步：第十轮验收 1-8 条复核（语料成对、gpt 跳跃
    >=5/6、jump-cand3 排第 2、idle >=50、walk-cand2 原始分 >0）。
-7. 分级自查：arc_grade / frame_grade / identity_grade 三类
-   新对的训练集分离率与归因率单列报告（不设硬线，看数值）。
+7. 分级自查：arc_grade / frame_grade / identity_grade /
+   torso_gap / limb_recolor 五类新对的训练集分离率与归因率
+   单列报告（不设硬线，看数值）；walk-cand3 的一致性分项
+   应低于第十轮（透底缝开始被检出）。
 8. 可复现性：stage B 前 5 epoch 损失记录（未重跑记未验）。
 
 判定口径：1-5 为本轮立项检验（程度校准是否成立）；任一
