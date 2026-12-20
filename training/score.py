@@ -33,7 +33,8 @@ def load_judge(model_path: str):
     """加载检查点，返回 (model, ckpt, device)。供 score_test.py 复用。"""
     ckpt = torch.load(model_path, map_location="cpu", weights_only=False)
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    model = Judge(vocab_size=len(ckpt["vocab"])).to(device)
+    model = Judge(vocab_size=len(ckpt["vocab"]),
+                  pool_mode=ckpt.get("pool_mode", "attn")).to(device)
     model.load_state_dict(ckpt["state"])
     model.eval()
     return model, ckpt, device

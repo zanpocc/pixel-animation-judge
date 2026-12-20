@@ -38,10 +38,17 @@ from PIL import Image
 
 # (分级破坏, 极端版破坏, 链第二级标签)
 CHAINS = (
-    ("arc_grade", "arc_break", "arc_break"),
     ("frame_grade", "frame_swap", "frame_swap"),
     ("identity_grade", "identity_flicker", "identity_flicker"),
 )
+
+# 弧线链（第十二轮备包，2026-12-20）：多级档位从轻到重，
+# 相邻对依次 frames > 0.75 > 0.5 > 0.25 > arc_break。
+# 第十一轮只有 0.5 一档，弧线相邻教学对仅 37 对（全部对的
+# 1.4%），frame/identity 链各 194 对——多级化后每个合格
+# 跳跃组贡献 4 对相邻对。旧对（frames>arc_grade、
+# arc_grade>arc_break）已在数据里时由去重逻辑跳过，不重复加。
+ARC_LEVELS = ("arc_grade75", "arc_grade", "arc_grade25")
 
 
 def load_m2_dataset(script: Path):
@@ -114,8 +121,6 @@ def main() -> None:
             added[label] = added.get(label, 0) + 1
 
         for graded, extreme, chain_label in CHAINS:
-            if graded == "arc_grade" and action not in ("jump", "run"):
-                continue
             graded_frames = ensure_dir(graded)
             if graded_frames is None:
                 continue
@@ -125,6 +130,21 @@ def main() -> None:
                 continue
             add_pair(f"corrupted/{graded}", graded_frames,
                      f"corrupted/{extreme}", extreme_frames, chain_label)
+
+        if action in ("jump", "run"):
+            prev_rel, prev_frames = "frames", frames
+            for level in ARC_LEVELS:
+                level_frames = ensure_dir(level)
+                if level_frames is None:
+                    break
+                add_pair(prev_rel, prev_frames,
+                         f"corrupted/{level}", level_frames, level)
+                prev_rel, prev_frames = f"corrupted/{level}", level_frames
+            else:
+                extreme_frames = ensure_dir("arc_break")
+                if extreme_frames is not None:
+                    add_pair(prev_rel, prev_frames,
+                             "corrupted/arc_break", extreme_frames, "arc_break")
 
         total_after += len(pairs)
         (group / "pairs.json").write_text(

@@ -347,6 +347,29 @@ def corrupt_identity_flicker(frames: list[Image.Image]) -> list[Image.Image]:
     return out
 
 
+def _arc_scale(frames: list[Image.Image], keep: float) -> list[Image.Image]:
+    """把每帧脚底向基线压，保留 keep 比例的腾空高度。
+
+    keep=1 是原样，keep=0 等价 arc_break（贴地）。脚底高度差
+    <8px 时原样返回，交给 identical_after_sampling 守卫跳过
+    （与 arc_break 同门槛）。
+    """
+    bottoms = []
+    for f in frames:
+        bbox = f.getchannel("A").getbbox()
+        bottoms.append(bbox[3] if bbox else f.size[1])
+    if not bottoms or max(bottoms) - min(bottoms) < 8:
+        return [f.copy() for f in frames]
+    base = max(bottoms)
+    out = []
+    for f, b in zip(frames, bottoms):
+        dy = round((base - b) * (1.0 - keep))
+        shifted = Image.new("RGBA", f.size, (0, 0, 0, 0))
+        shifted.paste(f, (0, dy))
+        out.append(shifted)
+    return out
+
+
 def corrupt_arc_grade(frames: list[Image.Image]) -> list[Image.Image]:
     """坏样本 15（第十一轮，分级弧线）：腾空高度减半。
 
@@ -358,23 +381,33 @@ def corrupt_arc_grade(frames: list[Image.Image]) -> list[Image.Image]:
     在“同一条、只差抬升量”上排序。arc_grade 把每帧脚底向
     基线压一半：同一条序列只改抬升量，配对 good>arc_grade
     与 arc_grade>arc_break 两级，教总分按弧线程度打分。
-    脚底高度差 <8px 时原样返回，交给守卫跳过（与 arc_break
-    同门槛；减半后差异须仍能被抽帧看见，守卫兜底）。
     """
-    bottoms = []
-    for f in frames:
-        bbox = f.getchannel("A").getbbox()
-        bottoms.append(bbox[3] if bbox else f.size[1])
-    if not bottoms or max(bottoms) - min(bottoms) < 8:
-        return [f.copy() for f in frames]
-    base = max(bottoms)
-    out = []
-    for f, b in zip(frames, bottoms):
-        dy = round((base - b) * 0.5)
-        shifted = Image.new("RGBA", f.size, (0, 0, 0, 0))
-        shifted.paste(f, (0, dy))
-        out.append(shifted)
-    return out
+    return _arc_scale(frames, 0.5)
+
+
+def corrupt_arc_grade75(frames: list[Image.Image]) -> list[Image.Image]:
+    """坏样本 19（第十二轮备包，多级弧线·轻）：保留 75% 腾空。
+
+    2026-12-20 审计：第十一轮弧线链只有 37 对相邻教学对
+    （frames>arc_grade 19 + arc_grade>arc_break 18），占全部
+    2555 对的 1.4%、跳跃对的 5.5%，而 frame/identity 两条链
+    各有 194 对——弧线链薄 5 倍，且只有 1 个中间档。多级链
+    frames > 0.75 > 0.5 > 0.25 > arc_break 给每个合格跳跃组
+    4 对相邻对，教总分在细粒度抬升差上排序。轻档与原样的
+    差异小，抽帧后相同则由守卫跳过（小抬升组自动落选）。
+    """
+    return _arc_scale(frames, 0.75)
+
+
+def corrupt_arc_grade25(frames: list[Image.Image]) -> list[Image.Image]:
+    """坏样本 20（第十二轮备包，多级弧线·重）：保留 25% 腾空。
+
+    与 arc_grade75 同批：多级链的第三档，介于减半与贴地
+    之间。相邻对 arc_grade>arc_grade25 与
+    arc_grade25>arc_break 让总分在低抬升区也必须按程度
+    排序，而不是只分“有弧线/没弧线”。
+    """
+    return _arc_scale(frames, 0.25)
 
 
 def corrupt_frame_grade(frames: list[Image.Image]) -> list[Image.Image]:
@@ -607,6 +640,10 @@ CORRUPTIONS = {
     # 第十一轮（2026-12-19）：分级严重度三件套，配对链由
     # data/add_graded_pairs.py 生成（good>分级>极端版）。
     "arc_grade": corrupt_arc_grade,
+    # 第十二轮备包（2026-12-20）：多级弧线链 0.75/0.25 两档，
+    # 相邻对由 add_graded_pairs.py 的 ARC_LEVELS 生成。
+    "arc_grade75": corrupt_arc_grade75,
+    "arc_grade25": corrupt_arc_grade25,
     "frame_grade": corrupt_frame_grade,
     "identity_grade": corrupt_identity_grade,
     # 用户试玩反馈（2026-12-19）：躯干透明长条、肢体异色条纹。

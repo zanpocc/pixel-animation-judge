@@ -65,6 +65,10 @@ CORRUPTION_TO_DIM = {
     # 打可读性，identity_grade（单帧轻配色偏移）打一致性；
     # 配对链 good>分级>极端版由 add_graded_pairs.py 生成。
     "arc_grade": "physics",
+    # 第十二轮备包（2026-12-20）：多级弧线链的 0.75/0.25 两档，
+    # 与 arc_grade 同打物理分项。
+    "arc_grade75": "physics",
+    "arc_grade25": "physics",
     "frame_grade": "readability",
     "identity_grade": "consistency",
     # 用户试玩反馈（2026-12-19）：躯干透底缝与肢体串色，
@@ -168,8 +172,19 @@ class FrameEncoder(nn.Module):
 
 
 class Judge(nn.Module):
-    def __init__(self, frame_dim: int = 128, vocab_size: int = None):
+    def __init__(self, frame_dim: int = 128, vocab_size: int = None,
+                 pool_mode: str = "attn"):
         super().__init__()
+        # 汇聚方式（第十二轮 A/B 候选，2026-12-20 备好，默认 attn
+        # 与第十一轮完全一致）：单查询注意力汇聚会被一帧陌生帧
+        # 劫持（G3-s0 f2 去帧消融：原始分 -4.01 -> +5.04）。
+        # attn_mean 把注意力汇聚与掩码均值汇聚拼接，均值路径对
+        # 单帧的权重上限是 1/T，单帧摆动应被结构性压小。切换
+        # pool_mode 会改变打分头输入维度，热启动需部分加载
+        # （train_judge.py --pool-mode 配合 strict=False 并打印
+        # 缺失/多余键），检查点保存 pool_mode 供 score.py 还原。
+        assert pool_mode in ("attn", "attn_mean"), pool_mode
+        self.pool_mode = pool_mode
         self.vocab = build_vocab()
         if vocab_size is None:
             vocab_size = len(self.vocab)
@@ -182,7 +197,8 @@ class Judge(nn.Module):
         self.attn = nn.MultiheadAttention(frame_dim, 4, batch_first=True)
         self.pool_query = nn.Parameter(torch.randn(1, 1, frame_dim))
         self.text_enc = TextEncoder(vocab_size)
-        fused = frame_dim + 32 + 1  # 序列向量 + 动作文本 + fps
+        pooled_dim = frame_dim * 2 if pool_mode == "attn_mean" else frame_dim
+        fused = pooled_dim + 32 + 1  # 序列向量 + 动作文本 + fps
         # Round-5: free total head kept, but anchored to the dims by a
         # consistency loss in train_judge.py. Pure total-from-dims
         # collapsed to action-only constants (preserve loss +
@@ -205,6 +221,10 @@ class Judge(nn.Module):
         q = self.pool_query.expand(b, -1, -1)
         pooled, _ = self.attn(q, feats, feats, key_padding_mask=~mask)
         pooled = pooled[:, 0]
+        if self.pool_mode == "attn_mean":
+            m = mask.unsqueeze(-1).float()
+            mean_pooled = (feats * m).sum(1) / m.sum(1).clamp(min=1.0)
+            pooled = torch.cat([pooled, mean_pooled], dim=1)
         cond = torch.cat([self.text_enc(spec_ids, spec_mask),
                           fps.unsqueeze(1).float() / 30.0], dim=1)
         fused = torch.cat([pooled, cond], dim=1)

@@ -266,6 +266,11 @@ def main():
                          "增量轮次应从上一轮权重续训。")
     ap.add_argument("--seed", type=int, default=0,
                     help="随机种子（0=不固定）；固定后可复现")
+    ap.add_argument("--pool-mode", default="attn",
+                    choices=["attn", "attn_mean"],
+                    help="序列汇聚方式；attn_mean（第十二轮 A/B 候选）"
+                         "拼接掩码均值汇聚，改变打分头输入维度，"
+                         "热启动自动走部分加载并打印缺失/多余键")
     args = ap.parse_args()
 
     if args.seed:
@@ -288,12 +293,21 @@ def main():
     # 评估用不打乱的 loader：输出顺序与 ds.pair_meta 对齐，
     # 自查才能把每对的对错归到具体动作和组上。
     eval_dl = DataLoader(ds, batch_size=args.batch_size, shuffle=False, collate_fn=collate)
-    model = Judge(vocab_size=len(vocab)).to(device)
+    model = Judge(vocab_size=len(vocab), pool_mode=args.pool_mode).to(device)
     if args.init:
         ckpt = torch.load(args.init, map_location=device)
         state = ckpt["state"] if isinstance(ckpt, dict) and "state" in ckpt else ckpt
-        model.load_state_dict(state)
-        print(f"热启动：已加载 {args.init}")
+        init_pool = ckpt.get("pool_mode", "attn") if isinstance(ckpt, dict) else "attn"
+        if init_pool != args.pool_mode:
+            # 汇聚结构切换：帧编码/时序/文本权重照常热启动，
+            # 打分头输入维度变了只能重初始化——缺失/多余键必须
+            # 打印出来，否则静默少加载会伪装成结构问题。
+            res = model.load_state_dict(state, strict=False)
+            print(f"热启动（部分加载，pool {init_pool} -> {args.pool_mode}）："
+                  f"缺失 {res.missing_keys}，多余 {res.unexpected_keys}")
+        else:
+            model.load_state_dict(state)
+            print(f"热启动：已加载 {args.init}")
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr)
     # 余弦退火：学习率随 epoch 衰减到 0，减少后期震荡发散。
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=args.epochs)
@@ -390,6 +404,7 @@ def main():
                     Path(args.out).parent.mkdir(parents=True, exist_ok=True)
                     torch.save({"state": best_state, "dims": DIMS,
                                 "specs": ACTION_SPECS, "vocab": vocab,
+                                "pool_mode": args.pool_mode,
                                 "best_acc": best_acc, "best_ep": best_ep},
                                Path(args.out).with_name("judge_partial.pt"))
                 except Exception as e:
@@ -413,7 +428,8 @@ def main():
         print(f"已恢复最佳权重：epoch {best_ep}，全量准确率 {best_acc:.2f}")
     Path(args.out).parent.mkdir(parents=True, exist_ok=True)
     torch.save({"state": model.state_dict(), "dims": DIMS,
-                "specs": ACTION_SPECS, "vocab": vocab}, args.out)
+                "specs": ACTION_SPECS, "vocab": vocab,
+                "pool_mode": args.pool_mode}, args.out)
     print(f"已保存：{args.out}")
 
     # 快速自查：好样本总分应高于坏样本。按破坏类型逐组打印，
@@ -468,6 +484,7 @@ def main():
         # 约 90 分、坏样本约 10 分，0-100 才有意义。
         ckpt = {"state": model.state_dict(), "dims": DIMS,
                 "specs": ACTION_SPECS, "vocab": vocab,
+                "pool_mode": args.pool_mode,
                 "calib": {"good_raw": statistics.fmean(good_raw_all),
                           "bad_raw": statistics.fmean(bad_raw_all)}}
         torch.save(ckpt, args.out)
