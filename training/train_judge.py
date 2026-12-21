@@ -244,6 +244,22 @@ def ranking_loss(good: torch.Tensor, bad: torch.Tensor) -> torch.Tensor:
     return F.softplus(-(good - bad)).mean()
 
 
+def dim_balance_weights(pair_meta) -> dict:
+    """按破坏映射维度的逆频权重，归一到逐对均值 1。
+
+    pair_meta 是 (组名, 动作, 破坏名) 列表。第十一轮实测：
+    readability 1081 对（42%）、physics 263 对（10%），总分
+    排序损失不加权时梯度被可读性主导。逆频加权后每个维度
+    的有效教学份额相等（各 20%）。
+    """
+    from collections import Counter
+    cnt = Counter(CORRUPTION_TO_DIM[c] for _, _, c in pair_meta)
+    n = len(pair_meta)
+    inv = {d: n / (len(DIMS) * c) for d, c in cnt.items()}
+    mean_w = sum(inv[CORRUPTION_TO_DIM[c]] for _, _, c in pair_meta) / n
+    return {d: w / mean_w for d, w in inv.items()}
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--data-dir", required=True)
@@ -271,6 +287,22 @@ def main():
                     help="序列汇聚方式；attn_mean（第十二轮 A/B 候选）"
                          "拼接掩码均值汇聚，改变打分头输入维度，"
                          "热启动自动走部分加载并打印缺失/多余键")
+    ap.add_argument("--dim-balance", action="store_true",
+                    help="总分排序损失按破坏映射维度的逆频加权"
+                         "（第十三轮候选，默认关）。第十一轮 2555 对里"
+                         "readability 占 42%、physics 只占 10%，总分损失"
+                         "梯度被可读性主导，弧线条上总分与可读性 Spearman"
+                         "=+1.000、与抬升 -0.805。逆频加权让每个维度对"
+                         "总分的教学量相等")
+    ap.add_argument("--preserve-mode", default="hinge",
+                    choices=["hinge", "equal"],
+                    help="保持项形式（默认 hinge=旧行为）。hinge 把坏样本"
+                         "的其余分项往上推到不低于好样本，系统性抬高"
+                         "“像被破坏过”的样本的分项，第十一轮语料上"
+                         "loop/physics/style 与总分 Spearman 约 -0.99"
+                         "（分项排序反转）。equal 改为锚定好坏其余分项"
+                         "相等（smooth L1，分项除以 100 后计算），只罚"
+                         "偏离不抬升")
     args = ap.parse_args()
 
     if args.seed:
@@ -287,6 +319,12 @@ def main():
     if len(ds) == 0:
         raise SystemExit(f"{args.data_dir} 里没有成对数据，先用 data/m2-dataset.py 生成。")
     print(f"成对样本：{len(ds)} 组，设备：{device}")
+    # 维度逆频权重（--dim-balance 时用）：按破坏映射维度的
+    # 全量对数取倒数并归一到均值 1，批次内逐对加权。
+    dim_weight = {}
+    if args.dim_balance:
+        dim_weight = dim_balance_weights(ds.pair_meta)
+        print(f"维度逆频权重：{ {d: round(w, 3) for d, w in dim_weight.items()} }")
     gen = torch.Generator().manual_seed(args.seed) if args.seed else None
     dl = DataLoader(ds, batch_size=args.batch_size, shuffle=True,
                     collate_fn=collate_train, generator=gen)
@@ -345,18 +383,33 @@ def main():
             with torch.amp.autocast("cuda", enabled=device == "cuda"):
                 og = model(g, gm, s_ids, s_mask, fps)
                 ob = model(b, bm, s_ids, s_mask, fps)
-                loss_total = ranking_loss(og["total"], ob["total"])
+                if args.dim_balance:
+                    w = torch.tensor(
+                        [dim_weight[CORRUPTION_TO_DIM[c]] for c in corrs],
+                        device=device)
+                    per_pair = F.softplus(-(og["total"] - ob["total"]))
+                    loss_total = (w * per_pair).sum() / w.sum()
+                else:
+                    loss_total = ranking_loss(og["total"], ob["total"])
                 loss_dim = torch.zeros((), device=device)
                 loss_preserve = torch.zeros((), device=device)
                 for i, c in enumerate(corrs):
                     d = DIMS.index(CORRUPTION_TO_DIM[c])
                     loss_dim = loss_dim + 0.5 * ranking_loss(og["dims"][i, d], ob["dims"][i, d])
-                    # 保持项：其余 4 个分项，坏样本不该比好样本差。
-                    # 把坏样本当“好”方、好样本当“坏”方排一次：
-                    # 坏 >= 好时损失趋近 0，坏 < 好时才罚。
                     others = [j for j in range(len(DIMS)) if j != d]
-                    loss_preserve = loss_preserve + ranking_loss(
-                        ob["dims"][i, others], og["dims"][i, others])
+                    if args.preserve_mode == "equal":
+                        # 相等锚：其余分项好坏应相等，只罚偏离。
+                        # 分项是 0-100 量级，除以 100 后 smooth L1
+                        # 与排序损失同量级。
+                        loss_preserve = loss_preserve + F.smooth_l1_loss(
+                            ob["dims"][i, others] / 100.0,
+                            og["dims"][i, others] / 100.0)
+                    else:
+                        # 保持项：其余 4 个分项，坏样本不该比好样本差。
+                        # 把坏样本当“好”方、好样本当“坏”方排一次：
+                        # 坏 >= 好时损失趋近 0，坏 < 好时才罚。
+                        loss_preserve = loss_preserve + ranking_loss(
+                            ob["dims"][i, others], og["dims"][i, others])
                 loss_dim = loss_dim / len(corrs)
                 loss_preserve = loss_preserve / len(corrs)
                 # 一致性锚：总分不能偏离分项加权和太远（第四轮总分
