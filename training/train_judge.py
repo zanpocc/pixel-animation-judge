@@ -301,7 +301,7 @@ def main():
                          "“像被破坏过”的样本的分项，第十一轮语料上"
                          "loop/physics/style 与总分 Spearman 约 -0.99"
                          "（分项排序反转）。equal 改为锚定好坏其余分项"
-                         "相等（smooth L1，分项除以 100 后计算），只罚"
+                         "相等（smooth L1，原始 logit 量级），只罚"
                          "偏离不抬升")
     args = ap.parse_args()
 
@@ -399,11 +399,15 @@ def main():
                     others = [j for j in range(len(DIMS)) if j != d]
                     if args.preserve_mode == "equal":
                         # 相等锚：其余分项好坏应相等，只罚偏离。
-                        # 分项是 0-100 量级，除以 100 后 smooth L1
-                        # 与排序损失同量级。
+                        # 注意分项在训练里是原始 logit 量级（约
+                        # -2.8..2.8，0-100 是打分时 sigmoid 校准的），
+                        # 不能除以 100：2026-12-22 审计实测除以 100 后
+                        # 梯度比 hinge 弱 4400-27000 倍，等于删掉保持项
+                        # 而非相等锚。原始量级 smooth L1（beta=1）下
+                        # diff=0.5 时每维梯度 0.125，与 hinge 同量级。
                         loss_preserve = loss_preserve + F.smooth_l1_loss(
-                            ob["dims"][i, others] / 100.0,
-                            og["dims"][i, others] / 100.0)
+                            ob["dims"][i, others],
+                            og["dims"][i, others])
                     else:
                         # 保持项：其余 4 个分项，坏样本不该比好样本差。
                         # 把坏样本当“好”方、好样本当“坏”方排一次：
